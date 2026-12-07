@@ -134,6 +134,51 @@ if st.button("Open large-width Dialog"):
     large_width_dialog()
 
 
+@st.dialog("Pixel width 400", width=400)
+def pixel_width_400_dialog() -> None:
+    st.write("This dialog is 400 pixels wide.")
+
+
+if st.button("Open 400px Dialog"):
+    pixel_width_400_dialog()
+
+
+@st.dialog("Pixel width 200", width=200)
+def pixel_width_200_dialog() -> None:
+    st.write("This dialog is 200 pixels wide.")
+
+
+if st.button("Open 200px Dialog"):
+    pixel_width_200_dialog()
+
+
+@st.dialog("Pixel width 100", width=100)
+def pixel_width_100_dialog() -> None:
+    st.write("This dialog requests 100 pixels.")
+
+
+if st.button("Open 100px Dialog"):
+    pixel_width_100_dialog()
+
+
+@st.dialog("Pixel width 2000", width=2000)
+def pixel_width_2000_dialog() -> None:
+    st.write("This dialog is 2000 pixels wide.")
+
+
+if st.button("Open 2000px Dialog"):
+    pixel_width_2000_dialog()
+
+
+@st.dialog("Pixel width drawer", width=420, position="left")
+def pixel_width_drawer_dialog() -> None:
+    st.write("This drawer starts at 420 pixels.")
+
+
+if st.button("Open 420px Left Drawer"):
+    pixel_width_drawer_dialog()
+
+
 @st.dialog("Dialog with headings")
 def headings_dialog() -> None:
     st.header("Header", help="Some tooltip!")
@@ -528,3 +573,41 @@ def dialog_parent_fragment() -> None:
 
 
 dialog_parent_fragment()
+
+
+# Regression coverage for #17562: closing a dialog with the mouse returns focus
+# to the button that opened it, which must not reopen the button's help tooltip.
+@st.dialog("Dialog opened from help button")
+def help_button_dialog() -> None:
+    st.write("This dialog was opened from a button with help.")
+    if st.button("Done", key="help-button-dialog-done-btn"):
+        st.rerun()
+
+
+if st.button(
+    "Open dialog from help button",
+    key="help-button-dialog-btn",
+    help="Help for the dialog trigger",
+):
+    help_button_dialog()
+
+
+# Regression coverage: a dialog the main script opened, and the user dismissed,
+# must reopen when a fragment declared below that call opens it. The fragment
+# rerun writes the dialog to a later event-container slot than the full run did.
+@st.dialog("Dialog shared by main and fragment")
+def dialog_shared_by_main_and_fragment() -> None:
+    st.write("Shared dialog content")
+
+
+if st.button("Open shared dialog from main"):
+    dialog_shared_by_main_and_fragment()
+
+
+@st.fragment
+def shared_dialog_fragment() -> None:
+    if st.button("Open shared dialog from fragment"):
+        dialog_shared_by_main_and_fragment()
+
+
+shared_dialog_fragment()

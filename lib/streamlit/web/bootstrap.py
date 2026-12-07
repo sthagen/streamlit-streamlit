@@ -19,9 +19,13 @@ import mimetypes
 import os
 import signal
 import sys
+import threading
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+import click
+
 from streamlit import cli_util, config, env_util, file_util, net_util, secrets
+from streamlit.errors import StreamlitSecretNotFoundError
 from streamlit.logger import get_logger
 from streamlit.watcher import report_watchdog_availability, watch_file
 from streamlit.web.server import Server, server_address_is_unix_socket, server_util
@@ -169,6 +173,7 @@ def _on_server_start(server: Server) -> None:
     _print_url(server.is_running_hello)
     _maybe_print_skills_recommendation()
     report_watchdog_availability()
+    _update_global_skills_in_background()
 
     def maybe_open_browser() -> None:
         if config.get_option("server.headless"):
@@ -221,6 +226,7 @@ def prepare_streamlit_environment(main_script_path: str) -> None:
     (`streamlit run`) or an ASGI server (`uvicorn myapp:app`).
 
     This function:
+    - Validates config environment variables and raises on invalid values
     - Ensures common MIME types are correctly registered
     - Sets the MAPBOX_API_KEY environment variable for PyDeck
     - Loads secrets from secrets.toml if it exists
@@ -237,12 +243,27 @@ def prepare_streamlit_environment(main_script_path: str) -> None:
     ``st.App`` with uvicorn directly, this is called during the ASGI lifespan
     startup phase.
     """
+    # Fail startup on an invalid env var, as `streamlit run` does. Use
+    # format_message() because str() of a Click error omits the option and
+    # variable names.
+    try:
+        config._validate_env_vars()
+    except click.ClickException as exc:
+        raise RuntimeError(exc.format_message()) from None
+
     _initialize_mimetypes()
     _fix_pydeck_mapbox_api_warning()
 
-    # Load secrets.toml if it exists
+    # Log a malformed or unloadable secrets file once, then continue startup.
+    # Cookie middleware already called load_if_toml_exists() while building
+    # the app, and that probe must not raise. XSRF and auth use the same
+    # probe later. Missing files stay silent.
     try:
-        secrets.load_if_toml_exists()
+        secrets._parse()
+    except StreamlitSecretNotFoundError as exc:
+        if exc.error_id != "no-secrets-found":
+            # User config error: put the parser text in the message, skip traceback.
+            _LOGGER.error("Failed to load secrets: %s", exc)  # noqa: TRY400
     except Exception:
         _LOGGER.exception("Failed to load secrets.toml file")
 
@@ -368,6 +389,33 @@ def _maybe_print_skills_recommendation() -> None:
     cli_util.print_to_cli("")
 
 
+def _update_global_skills_in_background() -> None:
+    """Update outdated global Streamlit agent skills without delaying startup.
+
+    Skipped for headless starts, such as deployments and CI. Runs the update in
+    a daemon thread. Logs any failure, including failing to start the thread, at
+    debug level instead of letting it reach the app.
+    """
+
+    def update() -> None:
+        try:
+            # Import and run the update here so hashing and writing stay off
+            # the server thread.
+            from streamlit.web import skills
+
+            skills.update_global_skills()
+        except Exception:
+            _LOGGER.debug("Could not update global Streamlit skills", exc_info=True)
+
+    try:
+        if config.get_option("server.headless"):
+            return
+        threading.Thread(target=update, name="GlobalSkillsUpdate", daemon=True).start()
+    except Exception:
+        # The process can run out of threads; the next start tries again.
+        _LOGGER.debug("Could not start the global skills update", exc_info=True)
+
+
 def load_config_options(flag_options: dict[str, Any]) -> None:
     """Load config options from config.toml files, then overlay the ones set by
     flag_options.
@@ -430,6 +478,7 @@ def _prepare_asgi_app_run_context(
     config._server_mode = server_mode
 
     report_watchdog_availability()
+    _update_global_skills_in_background()
 
 
 def run_asgi_app(

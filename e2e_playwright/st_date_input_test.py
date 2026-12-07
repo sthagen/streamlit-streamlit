@@ -27,6 +27,7 @@ from e2e_playwright.conftest import (
 )
 from e2e_playwright.shared.app_utils import (
     check_top_level_class,
+    clear_date_segments,
     click_toggle,
     expect_help_tooltip,
     expect_markdown,
@@ -39,7 +40,7 @@ from e2e_playwright.shared.app_utils import (
     type_date,
 )
 
-NUM_DATE_INPUTS = 30
+NUM_DATE_INPUTS = 37
 
 
 def test_date_input_rendering(themed_app: Page, assert_snapshot: ImageCompareFunction):
@@ -312,7 +313,11 @@ def test_handles_range_end_date_changes(app: Page):
 
 
 def test_handles_range_start_end_date_changes(app: Page):
-    """Test that it correctly handles changes to the start and end date of a range."""
+    """Test that clicking a day of a complete range starts a new range on it.
+
+    Covers a day inside the range, the current start date, and a month change
+    from the header picker before the end date is picked.
+    """
     date_field = get_date_input(app, "Range, two dates").get_by_test_id(
         "stDateInputField"
     )
@@ -331,6 +336,31 @@ def test_handles_range_start_end_date_changes(app: Page):
 
     expect_markdown(
         app, "Value 5: (datetime.date(2019, 7, 10), datetime.date(2019, 7, 12))"
+    )
+
+    # --- Clicking the current start date starts the new range on it ---
+    date_field.get_by_role("spinbutton").first.click()
+    # Pressing the start anchors React Aria on the current end (July 12) until
+    # the click ends, so this must not commit July 12.
+    calendar.get_by_label(re.compile(r"Wednesday, July 10, 2019 selected$")).click()
+
+    expect_markdown(app, "Value 5: (datetime.date(2019, 7, 10),)")
+
+    # --- The start date survives a month change from the header picker ---
+    # The picker renders outside the calendar, so focusing it makes React
+    # Aria drop the anchor.
+    month_trigger = calendar.get_by_role("button", name="month", exact=True)
+    month_trigger.click()
+    app.get_by_test_id("stDateInputHeaderPickerPopover").get_by_role(
+        "option", name="August"
+    ).click()
+    expect(month_trigger).to_have_text("August")
+
+    # The start stays anchored, so the hovered day may already read "selected".
+    calendar.get_by_label(re.compile(r"Friday, August 2, 2019( selected)?$")).click()
+
+    expect_markdown(
+        app, "Value 5: (datetime.date(2019, 7, 10), datetime.date(2019, 8, 2))"
     )
 
 
@@ -781,6 +811,26 @@ def test_date_input_query_param_range_seeding(page: Page, app_base_url: str):
     expect(page).to_have_url(re.compile(r"bound_range=2025-04-10"))
 
 
+def test_date_input_query_param_reversed_range_reverts_to_default(
+    page: Page, app_base_url: str
+):
+    """A reversed URL range falls back to the default and is removed from the URL."""
+    page.goto(
+        build_app_url(
+            app_base_url,
+            query={"bound_range": ["2025-03-15", "2025-03-01"]},
+        )
+    )
+    wait_for_app_loaded(page)
+
+    expect_prefixed_markdown(
+        page,
+        "Bound range:",
+        "(datetime.date(2025, 3, 1), datetime.date(2025, 3, 15))",
+    )
+    expect(page).not_to_have_url(re.compile(r"[?&]bound_range="))
+
+
 def test_date_input_query_param_out_of_range_resets(page: Page, app_base_url: str):
     """Test that out-of-bounds dates revert to default."""
     page.goto(build_app_url(app_base_url, query={"bound_minmax_date": "2024-01-01"}))
@@ -1183,3 +1233,250 @@ def test_date_input_on_change_ignore(app: Page):
     expect(spinbuttons.nth(0)).to_have_text("2025")
     expect(spinbuttons.nth(1)).to_have_text("03")
     expect(spinbuttons.nth(2)).to_have_text("05")
+
+
+def test_date_input_required_blocks_empty_commits_and_form_submits(app: Page):
+    """Verify required date inputs block empty form submissions and commits
+    while preserving hidden-label accessibility.
+    """
+    date_widget = get_element_by_key(app, "required_date")
+    range_widget = get_element_by_key(app, "required_range")
+    date_field = date_widget.get_by_test_id("stDateInputField")
+
+    expect_markdown(app, "required form submitted: False")
+    expect(app.get_by_text("Runs: 1", exact=True)).to_be_visible()
+    expect(date_widget.get_by_test_id("stDateInputError")).not_to_be_visible()
+    expect(date_field).to_have_attribute("aria-required", "true")
+    expect(date_widget.get_by_test_id("stWidgetLabelRequired")).to_be_visible()
+
+    submit_button = app.get_by_role(
+        "button", name="Submit required date input form", exact=True
+    )
+    submit_button.click()
+    expect(date_widget.get_by_test_id("stDateInputError")).to_be_visible()
+    expect(range_widget.get_by_test_id("stDateInputError")).to_be_visible()
+    expect(date_widget.get_by_role("alert")).to_have_text("This field is required.")
+    expect(range_widget.get_by_role("alert")).to_have_text("This field is required.")
+    expect_markdown(app, "required form submitted: False")
+    expect(app.get_by_text("Runs: 1", exact=True)).to_be_visible()
+    expect(app.get_by_text("Runs: 2", exact=True)).not_to_be_visible()
+
+    type_date(date_field, "2020", "01", "02")
+    submit_button.click()
+    expect(date_widget.get_by_test_id("stDateInputError")).not_to_be_visible()
+    expect(range_widget.get_by_test_id("stDateInputError")).to_be_visible()
+    expect_markdown(app, "required form submitted: False")
+    expect(app.get_by_text("Runs: 1", exact=True)).to_be_visible()
+    expect(app.get_by_text("Runs: 2", exact=True)).not_to_be_visible()
+
+    range_field = range_widget.get_by_test_id("stDateInputField")
+    type_date(range_field, "2020", "01", "01", "2020", "01", "07")
+    submit_button.click()
+    wait_for_app_run(app)
+
+    expect_markdown(app, "required form submitted: True")
+    expect_markdown(app, "required date: 2020-01-02")
+    expect_markdown(
+        app, "required range: (datetime.date(2020, 1, 1), datetime.date(2020, 1, 7))"
+    )
+    expect(app.get_by_text("Runs: 2", exact=True)).to_be_visible()
+    expect(date_widget.get_by_test_id("stDateInputError")).not_to_be_visible()
+    expect(range_widget.get_by_test_id("stDateInputError")).not_to_be_visible()
+
+    standalone_widget = get_element_by_key(app, "required_standalone")
+    standalone_field = standalone_widget.get_by_test_id("stDateInputField")
+    type_date(standalone_field, "2020", "02", "06")
+    wait_for_app_run(app)
+    expect_markdown(app, "required standalone: 2020-02-06")
+    expect(app.get_by_text("Runs: 3", exact=True)).to_be_visible()
+    expect(standalone_widget.get_by_test_id("stDateInputClearButton")).to_have_count(0)
+
+    clear_date_segments(standalone_field)
+    expect(standalone_widget.get_by_test_id("stDateInputError")).to_be_visible()
+    expect(standalone_widget.get_by_role("alert")).to_have_text(
+        "This field is required."
+    )
+    expect_markdown(app, "required standalone: 2020-02-06")
+    expect(app.get_by_text("Runs: 3", exact=True)).to_be_visible()
+    expect(app.get_by_text("Runs: 4", exact=True)).not_to_be_visible()
+
+    type_date(standalone_field, "2020", "03", "01")
+    wait_for_app_run(app)
+    expect_markdown(app, "required standalone: 2020-03-01")
+    expect(app.get_by_text("Runs: 4", exact=True)).to_be_visible()
+    expect(standalone_widget.get_by_test_id("stDateInputError")).not_to_be_visible()
+
+    range_standalone_widget = get_element_by_key(app, "required_standalone_range")
+    range_standalone_widget.scroll_into_view_if_needed()
+    range_standalone_field = range_standalone_widget.get_by_test_id("stDateInputField")
+    type_date(range_standalone_field, "2020", "01", "01", "2020", "01", "10")
+    # Escape-only still races React Aria in Linux Playwright; blur is the
+    # dedicated fallback that commits the painted complete range.
+    app.get_by_test_id("stApp").click(position={"x": 0, "y": 0})
+    wait_for_app_run(app)
+    expect_markdown(
+        app,
+        "required standalone range: (datetime.date(2020, 1, 1), datetime.date(2020, 1, 10))",
+    )
+    expect(app.get_by_text("Runs: 5", exact=True)).to_be_visible()
+    expect(
+        range_standalone_widget.get_by_test_id("stDateInputError")
+    ).not_to_be_visible()
+
+    hidden_widget = get_element_by_key(app, "required_hidden")
+    expect(hidden_widget.get_by_test_id("stDateInputField")).to_have_attribute(
+        "aria-required", "true"
+    )
+    expect(hidden_widget.get_by_test_id("stWidgetLabelRequired")).to_have_count(0)
+
+
+def test_date_input_required_marker_and_error_rendering(
+    themed_app: Page, assert_snapshot: ImageCompareFunction
+):
+    """Snapshot the required marker and the required error state."""
+    widget = get_element_by_key(themed_app, "required_standalone")
+    expect(widget.get_by_test_id("stWidgetLabelRequired")).to_be_visible()
+    assert_snapshot(widget, name="st_date_input-required_marker")
+
+    field = widget.get_by_test_id("stDateInputField")
+    type_date(field, "2020", "02", "06")
+    wait_for_app_run(themed_app)
+    clear_date_segments(field)
+    expect(widget.get_by_test_id("stDateInputError")).to_be_visible()
+    assert_snapshot(widget, name="st_date_input-required_error")
+
+
+def test_unavailable_dates_calendar_picker_rendering(
+    themed_app: Page, assert_snapshot: ImageCompareFunction
+):
+    """Open calendar shows strike-through unavailable weekends (light and dark)."""
+    date_input = get_element_by_key(themed_app, "weekdays_only")
+    date_input.get_by_test_id("stDateInputCalendarButton").click()
+    calendar = themed_app.get_by_test_id("stDateInputCalendar")
+    expect(calendar).to_be_visible()
+    # Confirm unavailable styling is present before snapshotting.
+    expect(
+        calendar.get_by_role("button", name=re.compile(r"Saturday, March 9"))
+    ).to_have_attribute("data-unavailable", "true")
+    assert_snapshot(
+        calendar,
+        name="st_date_input-unavailable_dates_calendar",
+    )
+
+
+def test_unavailable_range_calendar_picker_rendering(
+    themed_app: Page, assert_snapshot: ImageCompareFunction
+):
+    """Range calendar shows a selected span that gaps across unavailable weekends."""
+    date_input = get_element_by_key(themed_app, "weekdays_only_range")
+    date_input.get_by_test_id("stDateInputCalendarButton").click()
+    calendar = themed_app.get_by_test_id("stDateInputCalendar")
+    expect(calendar).to_be_visible()
+    # Snapshot only the day grid: the quick-select row depends on today's date
+    # relative to min/max, so including it would make the image change over time.
+    calendar_grid = calendar.get_by_role("grid")
+    expect(calendar_grid).to_be_visible()
+    # The Friday-to-Monday selection's highlight band skips the unavailable weekend.
+    expect(
+        calendar_grid.get_by_role("button", name=re.compile(r"Saturday, March 9"))
+    ).to_have_attribute("data-unavailable", "true")
+    expect(
+        calendar_grid.get_by_role(
+            "button",
+            name=re.compile(r"Friday, March 8, 2024 selected"),
+        )
+    ).to_be_visible()
+    assert_snapshot(
+        calendar_grid,
+        name="st_date_input-unavailable_range_calendar",
+    )
+
+
+def test_unavailable_weekend_not_selectable(app: Page):
+    """Weekends marked unavailable cannot be selected from the calendar."""
+    date_input = get_element_by_key(app, "weekdays_only")
+    date_input.get_by_test_id("stDateInputCalendarButton").click()
+    calendar = app.get_by_test_id("stDateInputCalendar")
+    saturday = calendar.get_by_role("button", name=re.compile(r"Saturday, March 9"))
+    expect(saturday).to_have_attribute("aria-disabled", "true")
+    saturday.click(force=True)
+    # Selecting a date closes the popover; an ignored unavailable click must
+    # leave it open. Checking markdown alone can race before a bad commit.
+    expect(calendar).to_be_visible()
+    expect_markdown(app, "Value weekdays only: 2024-03-08")
+
+    # Keyboard path: arrow from Friday onto Saturday, then Enter; value stays.
+    friday = calendar.get_by_role("button", name=re.compile(r"Friday, March 8"))
+    friday.focus()
+    app.keyboard.press("ArrowRight")
+    expect(saturday).to_be_focused()
+    app.keyboard.press("Enter")
+    expect(calendar).to_be_visible()
+    expect_markdown(app, "Value weekdays only: 2024-03-08")
+
+    monday = calendar.get_by_role("button", name=re.compile(r"Monday, March 11"))
+    monday.click()
+    wait_for_app_run(app)
+    expect_markdown(app, "Value weekdays only: 2024-03-11")
+
+
+def test_unavailable_range_endpoint_not_selectable(app: Page):
+    """Range mode rejects unavailable endpoints but allows spanning weekends."""
+    date_input = get_element_by_key(app, "weekdays_only_range")
+    date_input.get_by_test_id("stDateInputCalendarButton").click()
+    calendar = app.get_by_test_id("stDateInputCalendar")
+    saturday = calendar.get_by_role("button", name=re.compile(r"Saturday, March 9"))
+    expect(saturday).to_have_attribute("data-unavailable", "true")
+    friday_selected = calendar.get_by_role(
+        "button",
+        name=re.compile(r"Friday, March 8, 2024 selected"),
+    )
+    saturday.click(force=True)
+    # Selecting a date closes the popover; an ignored unavailable click must
+    # leave it open. Assert selection state sync (not only markdown) so a bad
+    # commit cannot race past expect_markdown.
+    expect(calendar).to_be_visible()
+    expect(friday_selected).to_be_visible()
+    expect(
+        calendar.get_by_role(
+            "button",
+            name=re.compile(r"Saturday, March 9, 2024 selected"),
+        )
+    ).to_have_count(0)
+    expect_markdown(
+        app,
+        "Value weekdays only range: (datetime.date(2024, 3, 8), datetime.date(2024, 3, 11))",
+    )
+
+    saturday.focus()
+    app.keyboard.press("Enter")
+    expect(calendar).to_be_visible()
+    expect(friday_selected).to_be_visible()
+    expect(
+        calendar.get_by_role(
+            "button",
+            name=re.compile(r"Saturday, March 9, 2024 selected"),
+        )
+    ).to_have_count(0)
+    expect_markdown(
+        app,
+        "Value weekdays only range: (datetime.date(2024, 3, 8), datetime.date(2024, 3, 11))",
+    )
+
+    # Only the start cell's label ends in "2024 selected", so this regex skips
+    # the end cell.
+    friday = friday_selected
+    friday.click()
+    wait_for_app_run(app)
+    expect_markdown(app, "Value weekdays only range: (datetime.date(2024, 3, 8),)")
+
+    monday = calendar.get_by_role(
+        "button",
+        name=re.compile(r"Monday, March 11, 2024"),
+    )
+    monday.click()
+    wait_for_app_run(app)
+    expect_markdown(
+        app,
+        "Value weekdays only range: (datetime.date(2024, 3, 8), datetime.date(2024, 3, 11))",
+    )

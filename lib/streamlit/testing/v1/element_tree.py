@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import builtins
+import json
 import keyword
 import textwrap
 from abc import ABC, abstractmethod
@@ -30,6 +31,7 @@ from typing import (
     ClassVar,
     Final,
     Generic,
+    Literal,
     NoReturn,
     Self,
     TypeAlias,
@@ -53,6 +55,9 @@ from streamlit.elements.widgets.time_widgets import (
 from streamlit.proto.Alert_pb2 import Alert as AlertProto
 from streamlit.proto.ButtonGroup_pb2 import ButtonGroup as ButtonGroupProto
 from streamlit.proto.Checkbox_pb2 import Checkbox as CheckboxProto
+from streamlit.proto.Dataframe_pb2 import Dataframe as DataframeProto
+from streamlit.proto.DateInput_pb2 import DateInput as DateInputProto
+from streamlit.proto.EChartsChart_pb2 import EChartsChart as EChartsChartProto
 from streamlit.proto.GapSize_pb2 import GapSize
 from streamlit.proto.Markdown_pb2 import Markdown as MarkdownProto
 from streamlit.proto.Slider_pb2 import Slider as SliderProto
@@ -60,17 +65,26 @@ from streamlit.proto.WidgetStates_pb2 import WidgetState, WidgetStates
 from streamlit.runtime.state.common import TESTING_KEY, user_key_from_element_id
 from streamlit.testing.v1.errors import AppTestError
 
+_ISO_WEEKDAY_TO_NAME: Final[dict[int, str]] = {
+    1: "monday",
+    2: "tuesday",
+    3: "wednesday",
+    4: "thursday",
+    5: "friday",
+    6: "saturday",
+    7: "sunday",
+}
+
 if TYPE_CHECKING:
     from pandas import DataFrame as PandasDataframe
 
     from streamlit.proto.AudioInput_pb2 import AudioInput as AudioInputProto
     from streamlit.proto.Block_pb2 import Block as BlockProto
     from streamlit.proto.Button_pb2 import Button as ButtonProto
+    from streamlit.proto.CameraInput_pb2 import CameraInput as CameraInputProto
     from streamlit.proto.ChatInput_pb2 import ChatInput as ChatInputProto
     from streamlit.proto.Code_pb2 import Code as CodeProto
     from streamlit.proto.ColorPicker_pb2 import ColorPicker as ColorPickerProto
-    from streamlit.proto.Dataframe_pb2 import Dataframe as DataframeProto
-    from streamlit.proto.DateInput_pb2 import DateInput as DateInputProto
     from streamlit.proto.DateTimeInput_pb2 import DateTimeInput as DateTimeInputProto
     from streamlit.proto.DownloadButton_pb2 import (
         DownloadButton as DownloadButtonProto,
@@ -109,6 +123,17 @@ if TYPE_CHECKING:
     from streamlit.typing import ChatInputValue
 
 T = TypeVar("T")
+
+# Public ``Dataframe.editing_mode`` strings. ``ADD_ONLY`` and ``DELETE_ONLY``
+# match ``num_rows`` (``"add"`` and ``"delete"``), not the proto names.
+_DATAFRAME_EDITING_MODE_NAMES: Final[dict[int, str]] = {
+    DataframeProto.EditingMode.READ_ONLY: "read_only",
+    DataframeProto.EditingMode.FIXED: "fixed",
+    DataframeProto.EditingMode.DYNAMIC: "dynamic",
+    DataframeProto.EditingMode.ADD_ONLY: "add",
+    DataframeProto.EditingMode.DELETE_ONLY: "delete",
+}
+
 
 # Public ``get()`` names that are not the node ``type`` string.
 _GET_TYPE_ALIASES: dict[str, str] = {
@@ -378,6 +403,18 @@ def _format_value_for_widget(format_func: Callable[[Any], str], value: Any) -> s
         raise
 
 
+def _button_group_option_label(option: ButtonGroupProto.Option) -> str:
+    """Rebuild the full ``format_func`` label that the frontend sends as the value.
+
+    The backend stores a leading icon in ``content_icon`` and still matches the
+    submitted value against this unsplit label. Keep this in step with
+    ``getOptionBaseContent`` in the frontend's ``ButtonGroup.tsx``.
+    """
+    if option.content_icon:
+        return f"{option.content_icon} {option.content}".strip()
+    return option.content
+
+
 @dataclass
 class InitialValue:
     """Used to represent the initial value of a widget."""
@@ -413,6 +450,7 @@ class Element(ABC):
     type: str = field(repr=False)
     proto: Any = field(repr=False)
     root: ElementTree = field(repr=False)
+    # Writable. Subclasses must not narrow this type.
     key: str | None
 
     @abstractmethod
@@ -510,6 +548,8 @@ class Widget(Element, ABC):
     disabled: bool
     key: str | None
     _value: Any
+    # Id of the fragment that rendered this widget, or "" outside any fragment.
+    _fragment_id: str = field(repr=False, default="", init=False)
 
     def __init__(self, proto: Any, root: ElementTree) -> None:
         self.proto = proto
@@ -779,38 +819,215 @@ class DownloadButton(Widget):
         return self.set_value(True)
 
 
+def _chat_input_accepts_files(accept_file: int) -> bool:
+    """Return whether this ``accept_file`` proto value allows attachments."""
+    from streamlit.proto.ChatInput_pb2 import ChatInput as ChatInputProto
+
+    return accept_file != ChatInputProto.AcceptFile.NONE
+
+
+def _chat_input_accepts_multiple_files(accept_file: int) -> bool:
+    """Return whether uploads accumulate instead of replacing one file."""
+    from streamlit.proto.ChatInput_pb2 import ChatInput as ChatInputProto
+
+    return accept_file in {
+        ChatInputProto.AcceptFile.MULTIPLE,
+        ChatInputProto.AcceptFile.DIRECTORY,
+    }
+
+
+def _assert_chat_input_filename(filename: str, allowed_types: Sequence[str]) -> None:
+    """Reject a filename the chat-input widget would not deserialize."""
+    if not allowed_types:
+        return
+
+    from streamlit.elements.lib.file_uploader_utils import enforce_filename_restriction
+    from streamlit.errors import StreamlitAPIException
+
+    try:
+        enforce_filename_restriction(filename, allowed_types)
+    except StreamlitAPIException as exc:
+        raise AppTestError(str(exc)) from exc
+
+
 @dataclass(repr=False)
 class ChatInput(Widget):
-    """A representation of ``st.chat_input``."""
+    r"""A representation of ``st.chat_input``.
+
+    ``set_value`` sets the message text. ``upload`` attaches files when the
+    widget was created with ``accept_file``. Text and files are submitted
+    together on the next ``run()`` and are not kept afterwards, matching the
+    browser widget.
+
+    Example
+    -------
+    >>> at = AppTest.from_string('''
+    ...     import streamlit as st
+    ...     prompt = st.chat_input("Say something", accept_file=True)
+    ...     if prompt and prompt.files:
+    ...         st.write(prompt.files[0].name)
+    ... ''')
+    >>> at.run()
+    >>> at.chat_input[0].upload("notes.txt", b"hello")
+    >>> at.run()
+    >>> at.markdown[0].value
+    'notes.txt'
+    """
 
     _value: str | None
+    # (file_id, filename, content, mime_type). InitialValue means the test
+    # has not called upload/clear. None means staged files were cleared.
+    # Chat input is a trigger, so committed files are not read back from
+    # session state on later runs.
+    _files: list[tuple[str, str, bytes, str]] | InitialValue | None = field(repr=False)
     proto: ChatInputProto = field(repr=False)
     placeholder: str
 
     def __init__(self, proto: ChatInputProto, root: ElementTree) -> None:
         super().__init__(proto, root)
         self.type = "chat_input"
+        self._files = InitialValue()
 
     def set_value(self, v: str | None) -> ChatInput:
-        """Set the value of the widget."""
+        """Set the message text, or ``None`` to clear pending text.
+
+        This does not attach or remove files. Use ``upload`` and ``clear``
+        for files.
+        """
         return super().set_value(v)
+
+    def _assert_accepts_files(self) -> None:
+        if _chat_input_accepts_files(self.proto.accept_file):
+            return
+        key_part = f" (key={self.key!r})" if self.key else ""
+        raise AppTestError(
+            f"st.chat_input{key_part} does not accept files. "
+            "Pass accept_file=True, 'multiple', or 'directory'."
+        )
+
+    def upload(
+        self,
+        filename: str,
+        content: bytes,
+        mime_type: str = "application/octet-stream",
+    ) -> ChatInput:
+        """Stage one file for the next submit.
+
+        ``accept_file=True`` replaces any file already staged. ``"multiple"``
+        and ``"directory"`` append. A later ``run()`` does not send the files
+        again.
+
+        Parameters
+        ----------
+        filename
+            File name. For ``accept_file="directory"``, this may be a
+            relative path such as ``"docs/notes.txt"``.
+        content
+            File content as bytes.
+        mime_type
+            MIME type. Defaults to ``"application/octet-stream"``.
+
+        Returns
+        -------
+        ChatInput
+            This widget, so calls can chain into ``set_value`` or ``run``.
+        """
+        from uuid import uuid4
+
+        self._assert_can_interact()
+        self._assert_accepts_files()
+        if not isinstance(filename, str) or filename == "":
+            raise AppTestError(
+                "st.chat_input file names must be a non-empty string. "
+                f"Got {filename!r}."
+            )
+        if not isinstance(content, bytes):
+            raise AppTestError(
+                "st.chat_input file content must be bytes. "
+                f"Got {type(content).__name__}."
+            )
+        if not isinstance(mime_type, str) or mime_type == "":
+            raise AppTestError(
+                "st.chat_input file MIME types must be a non-empty string. "
+                f"Got {mime_type!r}."
+            )
+        _assert_chat_input_filename(filename, list(self.proto.file_type))
+
+        record = (str(uuid4()), filename, content, mime_type)
+        if _chat_input_accepts_multiple_files(self.proto.accept_file):
+            staged = self._files if isinstance(self._files, list) else []
+            staged.append(record)
+            self._files = staged
+        else:
+            self._files = [record]
+        return self
+
+    def clear(self) -> ChatInput:
+        """Remove files staged for the next submit.
+
+        Does not clear text set with ``set_value`` and does not submit.
+
+        Returns
+        -------
+        ChatInput
+            This widget, so calls can chain.
+        """
+        self._assert_can_interact()
+        self._assert_accepts_files()
+        self._files = None
+        return self
+
+    def _get_files_to_register(self) -> list[tuple[str, str, bytes, str]]:
+        """Return files staged for this submit.
+
+        Unlike ``FileUploader``, chat input does not replay files from
+        session state. Each submit is one-shot.
+        """
+        files = self._files
+        if not isinstance(files, list):
+            return []
+        return files
 
     @property
     def _widget_state(self) -> WidgetState:
+        from streamlit.proto.Common_pb2 import (
+            FileUploaderState as FileUploaderStateProto,
+        )
+
         ws = WidgetState()
         ws.id = self.id
-        if self._value is not None:
-            ws.chat_input_value.data = self._value
+        files = self._get_files_to_register()
+        if self._value is None and not files:
+            return ws
+
+        # The frontend always sends `data` on submit, including "" when the
+        # user attached files without typing. Omitting the field makes
+        # ChatInputSerde treat the submit as no value.
+        ws.chat_input_value.data = "" if self._value is None else self._value
+        if not files:
+            return ws
+
+        state_proto = FileUploaderStateProto()
+        for file_id, filename, content, _mime_type in files:
+            file_info = state_proto.uploaded_file_info.add()
+            file_info.file_id = file_id
+            file_info.name = filename
+            file_info.size = len(content)
+            file_info.file_urls.file_id = file_id
+            file_info.file_urls.upload_url = f"/mock/upload/test session id/{file_id}"
+            file_info.file_urls.delete_url = f"/mock/upload/test session id/{file_id}"
+        ws.chat_input_value.file_uploader_state.CopyFrom(state_proto)
         return ws
 
     @property
     def value(self) -> str | ChatInputValue | None:
-        """The pending or last submitted chat input value.
+        """The pending text or the last submitted chat input value.
 
-        Before ``.run()``, a pending ``set_value`` is that string (including ``""``).
-        After ``.run()``, this is a plain ``str`` for a text-only chat input, a
-        ``ChatInputValue`` when ``accept_file`` or ``accept_audio`` is enabled, and
-        ``None`` when nothing was submitted.
+        Before ``.run()``, a pending ``set_value`` is that string (including
+        ``""``). Staged files are not included until after ``.run()``.
+        After ``.run()``, this is a plain ``str`` for a text-only chat input,
+        a ``ChatInputValue`` when ``accept_file`` or ``accept_audio`` is
+        enabled, and ``None`` when nothing was submitted.
         """
         if self._value is not None:
             return self._value
@@ -871,7 +1088,6 @@ class Code(Element):
 
     language: str
     show_line_numbers: bool
-    key: None
 
     def __init__(self, proto: CodeProto, root: ElementTree) -> None:
         self.proto = proto
@@ -933,6 +1149,14 @@ class ColorPicker(Widget):
 
 @dataclass(repr=False)
 class Dataframe(Element):
+    """A representation of ``st.dataframe`` and ``st.data_editor``.
+
+    ``.value`` is the input table as a pandas DataFrame, without cell edits.
+    ``set_value()`` raises ``AppTestError`` and leaves that table unchanged.
+    Tables whose ``editing_mode`` is not ``"read_only"`` are also listed on
+    ``AppTest.data_editor``.
+    """
+
     proto: DataframeProto = field(repr=False)
 
     def __init__(self, proto: DataframeProto, root: ElementTree) -> None:
@@ -941,6 +1165,48 @@ class Dataframe(Element):
         self.type = "dataframe"
         # Extract user key from the element id if present
         self.key = user_key_from_element_id(proto.id) if proto.id else None
+
+    @property
+    def editing_mode(self) -> str:
+        """Configured row-editing mode.
+
+        - ``"read_only"``: ``st.dataframe``.
+        - ``"fixed"``, ``"dynamic"``, ``"add"``, or ``"delete"``: ``st.data_editor``,
+          matching its ``num_rows`` value. Disabled editors keep their mode.
+        """
+        mode = self.proto.editing_mode
+        name = _DATAFRAME_EDITING_MODE_NAMES.get(mode)
+        if name is not None:
+            return name
+        # Unmapped values stay readable: a known enum uses its lowercase proto
+        # name, and any other number stays decimal text. The name branch is
+        # unreachable while the map lists every current enum value.
+        try:
+            return DataframeProto.EditingMode.Name(
+                mode
+            ).lower()  # pragma: no cover - defensive
+        except ValueError:
+            return str(mode)
+
+    def _raise_unsupported_interaction(self, method: str) -> NoReturn:
+        # Read-only dataframes keep the generic message, which points to session
+        # state (selection state accepts writes). Editors cannot use set_value();
+        # a keyed editor is seeded by assigning its edit state before run().
+        if self.editing_mode == "read_only":
+            super()._raise_unsupported_interaction(method)
+        key_part = f" (key={self.key!r})" if self.key else ""
+        if self.key:
+            session_state_note = (
+                " Assign the edit state (edited_rows, added_rows, deleted_rows)"
+                " on at.session_state before run()."
+            )
+        else:
+            session_state_note = " Use a Playwright e2e test."
+        raise AppTestError(
+            f"{method}() is not supported for data_editor{key_part}. "
+            "AppTest can read the table and editing_mode, but it does not "
+            f"apply cell edits through {method}().{session_state_note}"
+        )
 
     @property
     def value(self) -> PandasDataframe:
@@ -970,6 +1236,8 @@ class DateInput(Widget):
     is_range: bool
     help: str
     form_id: str
+    enabled_dates: list[str] | None
+    disabled_dates: list[str] | None
 
     def __init__(self, proto: DateInputProto, root: ElementTree) -> None:
         super().__init__(proto, root)
@@ -977,6 +1245,19 @@ class DateInput(Widget):
         self.type = "date_input"
         self.min = datetime.strptime(proto.min, "%Y-%m-%d").date()
         self.max = datetime.strptime(proto.max, "%Y-%m-%d").date()
+        filter_entries = [
+            *(_ISO_WEEKDAY_TO_NAME[day] for day in proto.filter_weekdays),
+            *proto.filter_dates,
+        ]
+        if proto.availability_mode == DateInputProto.AvailabilityMode.ALLOW:
+            self.enabled_dates = filter_entries
+            self.disabled_dates = None
+        elif proto.availability_mode == DateInputProto.AvailabilityMode.BLOCK:
+            self.enabled_dates = None
+            self.disabled_dates = filter_entries
+        else:
+            self.enabled_dates = None
+            self.disabled_dates = None
 
     def set_value(self, v: DateValue) -> DateInput:
         """Set the value of the widget."""
@@ -1000,6 +1281,65 @@ class DateInput(Widget):
         state = self.root.session_state
         assert state
         return state[self.id]  # type: ignore
+
+
+@dataclass(repr=False)
+class EChartsChart(Element):
+    """A representation of ``st.echarts_chart``.
+
+    - ``.spec`` and ``.value`` are the chart option as a dict.
+    - A dataframe in ``dataset.source`` appears in the spec as a
+      ``{"name": ...}`` placeholder; ``.datasets`` maps each name to its
+      DataFrame.
+    - Each access returns a fresh copy.
+    - A keyed ``on_select`` chart's selection is ``at.session_state[key]``,
+      not ``.value``.
+    - ``set_value()`` raises ``AppTestError``.
+    """
+
+    proto: EChartsChartProto = field(repr=False)
+
+    def __init__(self, proto: EChartsChartProto, root: ElementTree) -> None:
+        super().__init__(proto, root)
+        self.type = "echarts_chart"
+        self.key = user_key_from_element_id(proto.id) if proto.id else None
+
+    @property
+    def spec(self) -> dict[str, Any]:
+        """The chart option as a dict."""
+        return cast("dict[str, Any]", json.loads(self.proto.spec))
+
+    @property
+    def value(self) -> dict[str, Any]:
+        """The chart option, also when ``on_select`` is set."""
+        return self.spec
+
+    @property
+    def datasets(self) -> dict[str, PandasDataframe]:
+        """DataFrames for the spec's ``dataset.source`` placeholders, by name."""
+        return {
+            dataset.name: dataframe_util.convert_arrow_bytes_to_pandas_df(
+                dataset.data.data
+            )
+            for dataset in self.proto.datasets
+        }
+
+    @property
+    def theme(self) -> Literal["streamlit"] | None:
+        """``"streamlit"``, or ``None`` for ECharts' default theme."""
+        return cast("Literal['streamlit'] | None", self.proto.theme or None)
+
+    @property
+    def renderer(self) -> Literal["canvas", "svg"]:
+        """``"canvas"`` (the default) or ``"svg"``."""
+        if self.proto.renderer == EChartsChartProto.Renderer.SVG:
+            return "svg"
+        return "canvas"
+
+    @property
+    def alt(self) -> str | None:
+        """The chart's ``alt`` text, or ``None`` when unset."""
+        return self.proto.alt if self.proto.HasField("alt") else None
 
 
 @dataclass(repr=False)
@@ -1030,7 +1370,6 @@ class HeadingBase(Element, ABC):
     tag: str
     anchor: str | None
     hide_anchor: bool
-    key: None
 
     def __init__(self, proto: HeadingProto, root: ElementTree, type_: str) -> None:
         self.proto = proto
@@ -1071,7 +1410,6 @@ class Image(Element):
     """A representation of ``st.image``."""
 
     proto: ImageListProto = field(repr=False)
-    key: None
 
     def __init__(self, proto: ImageListProto, root: ElementTree) -> None:
         self.proto = proto
@@ -1095,7 +1433,6 @@ class Help(Element):
     """A representation of ``st.help``."""
 
     proto: HelpProto = field(repr=False)
-    key: None
     name: str
 
     def __init__(self, proto: HelpProto, root: ElementTree) -> None:
@@ -1134,7 +1471,6 @@ class Html(Element):
     """A representation of ``st.html``."""
 
     proto: HtmlProto = field(repr=False)
-    key: None
 
     def __init__(self, proto: HtmlProto, root: ElementTree) -> None:
         super().__init__(proto, root)
@@ -1152,7 +1488,6 @@ class Progress(Element):
     """A representation of ``st.progress``."""
 
     proto: ProgressProto = field(repr=False)
-    key: None
 
     def __init__(self, proto: ProgressProto, root: ElementTree) -> None:
         super().__init__(proto, root)
@@ -1214,7 +1549,6 @@ class PageLink(Element):
     """
 
     proto: PageLinkProto = field(repr=False)
-    key: None
 
     def __init__(self, proto: PageLinkProto, root: ElementTree) -> None:
         super().__init__(proto, root)
@@ -1259,7 +1593,6 @@ class Markdown(Element):
     proto: MarkdownProto = field(repr=False)
 
     allow_html: bool
-    key: None
 
     def __init__(self, proto: MarkdownProto, root: ElementTree) -> None:
         self.proto = proto
@@ -1290,6 +1623,11 @@ class Divider(Markdown):
         super().__init__(proto, root)
         self.type = "divider"
 
+    @property
+    def gap(self) -> GapValue:
+        """The ``gap`` argument passed to ``st.divider`` (``"medium"`` when omitted)."""
+        return _public_gap_value(self.proto.gap_config)
+
 
 @dataclass(repr=False)
 class Latex(Markdown):
@@ -1303,7 +1641,6 @@ class Space(Element):
     """A representation of ``st.space``."""
 
     proto: SpaceProto = field(repr=False)
-    key: None
     size: SpaceSize | None
 
     def __init__(
@@ -1361,8 +1698,7 @@ class ButtonGroup(Widget, Generic[T]):
         super().__init__(proto, root)
         self._value = InitialValue()
         self.type = "button_group"
-        # Store formatted content strings for value serialization
-        self.options = [opt.content for opt in proto.options]
+        self.options = [_button_group_option_label(opt) for opt in proto.options]
 
     @property
     def _is_single_select(self) -> bool:
@@ -1422,7 +1758,26 @@ class ButtonGroup(Widget, Generic[T]):
 
         For single-select mode, pass a single value or None to clear the selection.
         For multi-select mode, pass a list of values (use empty list to clear).
+        Each value can be a raw option, or its label from ``options`` when
+        ``format_func`` cannot format that label. Raises ``AppTestError`` if a
+        value matches no option.
         """
+        self._assert_can_interact()
+        if v is not None:
+            selected = [v] if self._is_single_select else cast("list[T]", v)
+            format_func = self.format_func
+            for option in selected:
+                if _format_value_for_widget(format_func, option) not in self.options:
+                    command = (
+                        "pills"
+                        if self.proto.style == ButtonGroupProto.Style.PILLS
+                        else "segmented_control"
+                    )
+                    key_part = f" (key={self.key!r})" if self.key else ""
+                    raise AppTestError(
+                        f"Cannot set {command}{key_part} to {option!r}. "
+                        f"It is not one of the options: {self.options}."
+                    )
         return super().set_value(v)
 
     def select(self, v: T) -> ButtonGroup[T]:
@@ -1597,7 +1952,7 @@ class AudioInput(Widget):
         # field reads as 0, which is not that signal.
         self.sample_rate = proto.sample_rate if proto.HasField("sample_rate") else None
 
-    def set_value(  # ty: ignore[invalid-method-override]
+    def set_value(  # ty: ignore[incompatible-method-override, lost-keyword-for-regular-parameter]
         self,
         file: tuple[str, bytes, str] | None,
     ) -> Self:
@@ -1728,6 +2083,230 @@ class AudioInput(Widget):
         return cast("UploadedFile | None", state[self.id])
 
 
+_CAMERA_INPUT_MIME: Final = "image/jpeg"
+_CAMERA_RESOLUTION_BY_HEIGHT: Final[dict[int, str]] = {
+    480: "480p",
+    720: "720p",
+    1080: "1080p",
+}
+
+
+def _parse_camera_input_file(file: object) -> tuple[str, bytes, str]:
+    """Return one ``(filename, content, mime_type)`` JPEG photo.
+
+    ``st.camera_input`` captures one ``image/jpeg`` file whose name ends in
+    ``.jpg``. ``AppTest`` rejects any other shape, including a list, so a test
+    cannot stage a payload the browser widget cannot produce.
+    """
+    if (
+        isinstance(file, tuple)
+        and len(file) == 3
+        and isinstance(file[0], str)
+        and isinstance(file[1], (bytes, bytearray))
+        and isinstance(file[2], str)
+    ):
+        filename, content, mime_type = file
+        if not filename.lower().endswith(".jpg"):
+            raise AppTestError(
+                f"st.camera_input only captures .jpg files. Got filename {filename!r}."
+            )
+        if mime_type.lower() != _CAMERA_INPUT_MIME:
+            raise AppTestError(
+                f"st.camera_input photos use MIME type {_CAMERA_INPUT_MIME!r}. "
+                f"Got {mime_type!r}."
+            )
+        # Return the browser MIME type for case-variants such as "Image/JPEG".
+        return filename, bytes(content), _CAMERA_INPUT_MIME
+    if isinstance(file, list):
+        raise AppTestError(
+            "st.camera_input captures one photo. A list is not accepted."
+        )
+    raise AppTestError(
+        "st.camera_input captures one photo. "
+        "Pass one (filename, content, mime_type) tuple whose content is bytes, "
+        f"or None to clear. Got {type(file).__name__}."
+    )
+
+
+@dataclass(repr=False)
+class CameraInput(Widget):
+    r"""A representation of ``st.camera_input``.
+
+    The photo is one JPEG file, ``(filename, content, mime_type)``.
+    ``.upload()`` replaces any staged photo. Unlike ``FileUploader``, this
+    widget does not accept a list or append files.
+
+    ``AppTest`` accepts a photo only when:
+
+    - the filename ends in ``.jpg``
+    - the MIME type is ``image/jpeg``
+
+    ``resolution`` is the value passed to ``st.camera_input``:
+    ``"480p"``, ``"720p"``, ``"1080p"``, or ``None`` when the script omits it.
+
+    Example
+    -------
+    >>> at = AppTest.from_string('''
+    ...     import streamlit as st
+    ...     photo = st.camera_input("Take a picture")
+    ...     if photo:
+    ...         st.write(photo.name)
+    ... ''')
+    >>> at.run()
+    >>> at.camera_input[0].set_value(("shot.jpg", b"jpeg", "image/jpeg"))
+    >>> at.run()
+    >>> at.markdown[0].value
+    'shot.jpg'
+    """
+
+    # (file_id, filename, content, mime_type). InitialValue means the test
+    # has not called set_value/upload/clear. None means the photo was cleared.
+    _files: list[tuple[str, str, bytes, str]] | InitialValue | None
+
+    proto: CameraInputProto = field(repr=False)
+    label: str
+    help: str
+    form_id: str
+    resolution: str | None
+
+    def __init__(self, proto: CameraInputProto, root: ElementTree) -> None:
+        super().__init__(proto, root)
+        self._files = InitialValue()
+        self.type = "camera_input"
+        # An unset optional int reads as 0, which is not a mapped height, so
+        # an omitted resolution and any other unmapped height are both None.
+        self.resolution = _CAMERA_RESOLUTION_BY_HEIGHT.get(proto.resolution_height)
+
+    def set_value(  # ty: ignore[incompatible-method-override, lost-keyword-for-regular-parameter]
+        self,
+        file: tuple[str, bytes, str] | None,
+    ) -> Self:
+        """Set the photo, or ``None`` to clear it.
+
+        Parameters
+        ----------
+        file
+            ``(filename, content, mime_type)`` for one JPEG photo.
+            ``filename`` must end in ``.jpg`` and ``mime_type`` must be
+            ``image/jpeg``. ``None`` clears the photo.
+
+        Returns
+        -------
+        CameraInput
+            The CameraInput instance for method chaining.
+        """
+        from uuid import uuid4
+
+        self._assert_can_interact()
+        if file is None:
+            self._files = None
+            return self
+        filename, content, mime_type = _parse_camera_input_file(file)
+        self._files = [(str(uuid4()), filename, content, mime_type)]
+        return self
+
+    def upload(
+        self,
+        filename: str,
+        content: bytes,
+        mime_type: str = _CAMERA_INPUT_MIME,
+    ) -> Self:
+        """Stage one photo, replacing any photo already staged.
+
+        Parameters
+        ----------
+        filename
+            The file name. Must end in ``.jpg``.
+        content
+            The file content as bytes.
+        mime_type
+            MIME type of the photo. Defaults to ``image/jpeg``. Any other
+            value raises ``AppTestError``.
+
+        Returns
+        -------
+        CameraInput
+            The CameraInput instance for method chaining.
+        """
+        return self.set_value((filename, content, mime_type))
+
+    def clear(self) -> Self:
+        """Clear the photo.
+
+        Returns
+        -------
+        CameraInput
+            The CameraInput instance for method chaining.
+        """
+        return self.set_value(None)
+
+    def _get_files_to_register(self) -> list[tuple[str, str, bytes, str]]:
+        """Return the photo to register, if any.
+
+        When the test has not staged a change, reuse the ``UploadedFile``
+        already in session state so the photo survives later ``run()`` calls.
+        """
+        if not isinstance(self._files, InitialValue):
+            return self._files or []
+
+        from streamlit.runtime.uploaded_file_manager import UploadedFile
+
+        state = self.root.session_state
+        if not state:
+            return []
+        try:
+            current_value = state[self.id]
+        except KeyError:
+            return []
+        if not isinstance(current_value, UploadedFile):
+            return []
+        return [
+            (
+                current_value.file_id,
+                current_value.name,
+                current_value.getvalue(),
+                current_value.type,
+            )
+        ]
+
+    @property
+    def _widget_state(self) -> WidgetState:
+        """Protobuf message representing the state of the widget."""
+        from streamlit.proto.Common_pb2 import (
+            FileUploaderState as FileUploaderStateProto,
+        )
+
+        ws = WidgetState()
+        ws.id = self.id
+        files_to_use = self._get_files_to_register()
+        if not files_to_use:
+            return ws
+
+        state_proto = FileUploaderStateProto()
+        for file_id, filename, content, _mime_type in files_to_use:
+            file_info = state_proto.uploaded_file_info.add()
+            file_info.file_id = file_id
+            file_info.name = filename
+            file_info.size = len(content)
+            file_info.file_urls.file_id = file_id
+            file_info.file_urls.upload_url = f"/mock/upload/test session id/{file_id}"
+            file_info.file_urls.delete_url = f"/mock/upload/test session id/{file_id}"
+        ws.file_uploader_state_value.CopyFrom(state_proto)
+        return ws
+
+    @property
+    def value(self) -> UploadedFile | None:
+        """The photo committed by the last ``run()``.
+
+        ``set_value`` stages a photo without updating this property.
+        The value is an ``UploadedFile``, or ``None`` when no photo is
+        committed.
+        """
+        state = self.root.session_state
+        assert state
+        return cast("UploadedFile | None", state[self.id])
+
+
 @dataclass(repr=False)
 class FileUploader(Widget):
     r"""A representation of ``st.file_uploader``.
@@ -1778,7 +2357,7 @@ class FileUploader(Widget):
         """Allowed file types for upload. (list of str)"""  # noqa: D400
         return list(self.proto.type)
 
-    def set_value(  # ty: ignore[invalid-method-override]
+    def set_value(  # ty: ignore[incompatible-method-override, lost-keyword-for-regular-parameter]
         self,
         files: (tuple[str, bytes, str] | Sequence[tuple[str, bytes, str]] | None),
     ) -> Self:
@@ -1803,10 +2382,7 @@ class FileUploader(Widget):
             self._files = None
         elif isinstance(files, tuple) and len(files) == 3 and isinstance(files[0], str):
             # Single file as tuple (filename, content, mime_type)
-            single_file = cast(  # type: ignore[redundant-cast]
-                "tuple[str, bytes, str]", files
-            )
-            filename, content, mime_type = single_file
+            filename, content, mime_type = files
             self._files = [(str(uuid4()), filename, content, mime_type)]
         else:
             # Multiple files
@@ -2519,7 +3095,7 @@ class Table(Element):
 class Text(Element):
     proto: TextProto = field(repr=False)
 
-    key: None = None
+    key: str | None = None
 
     def __init__(self, proto: TextProto, root: ElementTree) -> None:
         self.proto = proto
@@ -2722,10 +3298,16 @@ class DateTimeInput(Widget):
         from datetime import datetime
 
         def _parse_dt(value: str) -> datetime:
-            try:
-                return datetime.strptime(value, "%Y-%m-%dT%H:%M")
-            except ValueError:
-                return datetime.strptime(value, "%Y/%m/%d, %H:%M")
+            for fmt in (
+                "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%dT%H:%M",
+                "%Y/%m/%d, %H:%M",
+            ):
+                try:
+                    return datetime.strptime(value, fmt)
+                except ValueError:
+                    continue
+            raise ValueError(f"Unrecognized datetime wire format: {value!r}")
 
         ws = WidgetState()
         ws.id = self.id
@@ -2734,7 +3316,7 @@ class DateTimeInput(Widget):
         min_dt = _parse_dt(self.min)
         max_dt = _parse_dt(self.max)
 
-        serde = DateTimeInputSerde(value=None, min=min_dt, max=max_dt)
+        serde = DateTimeInputSerde(value=None, min=min_dt, max=max_dt, step=self.step)
         serialized_value = serde.serialize(self.value)
         if serialized_value is not None:
             ws.string_array_value.data[:] = serialized_value
@@ -2825,10 +3407,16 @@ class Block:
         self,
         proto: BlockProto | None,
         root: ElementTree,
+        *,
+        type: str | None = None,
     ) -> None:
         self.children = {}
         self.proto = proto
-        if proto:
+        if type is not None:
+            # A subclass that only has a sub-message passes its public type
+            # here so it does not assign `type` again after this init.
+            self.type = type
+        elif proto:
             ty = proto.WhichOneof("type")
             if ty is not None:
                 self.type = ty
@@ -2845,7 +3433,10 @@ class Block:
 
     def __iter__(self) -> Iterator[Node]:
         yield self
-        for child_idx in self.children:
+        # Yield children in page order (delta index). Insertion order can
+        # differ, for example when a fragment run appends its deltas after the
+        # elements kept from the previous run.
+        for child_idx in sorted(self.children):
             yield from self.children[child_idx]
 
     def __getitem__(self, k: int) -> Node:
@@ -2918,6 +3509,10 @@ class Block:
         )
 
     @property
+    def camera_input(self) -> WidgetList[CameraInput]:
+        return WidgetList(self.get("camera_input"))  # type: ignore
+
+    @property
     def caption(self) -> ElementList[Caption]:
         return ElementList(self.get("caption"))  # type: ignore
 
@@ -2956,6 +3551,7 @@ class Block:
         """``st.container`` blocks, including horizontal/flex containers.
 
         The implicit row wrapper created by ``st.columns`` is excluded.
+        ``grid.cell()`` blocks are excluded.
         """
         return BlockList(
             [
@@ -2967,12 +3563,30 @@ class Block:
                 # st.columns currently emits a flex-container whose direct
                 # children are Column blocks; that wrapper is not st.container.
                 and not any(isinstance(child, Column) for child in e.children.values())
+                # grid.cell() is a flex container tagged with grid_cell.
+                # A nested st.container has no grid_cell and stays included.
+                and not (e.proto is not None and e.proto.HasField("grid_cell"))
             ]
         )
 
     @property
     def dataframe(self) -> ElementList[Dataframe]:
         return ElementList(self.get("dataframe"))  # type: ignore
+
+    @property
+    def data_editor(self) -> ElementList[Dataframe]:
+        """``st.data_editor`` elements (dataframes that are not read-only).
+
+        ``dataframe`` includes these elements too. AppTest does not apply cell
+        edits.
+        """
+        return ElementList(
+            [
+                dataframe
+                for dataframe in self.dataframe
+                if dataframe.editing_mode != "read_only"
+            ]
+        )
 
     @property
     def date_input(self) -> WidgetList[DateInput]:
@@ -2991,6 +3605,10 @@ class Block:
         return WidgetList(self.get("download_button"))  # type: ignore
 
     @property
+    def echarts_chart(self) -> ElementList[EChartsChart]:
+        return ElementList(self.get("echarts_chart"))  # type: ignore
+
+    @property
     def error(self) -> ElementList[Error]:
         return ElementList(self.get("error"))  # type: ignore
 
@@ -3005,6 +3623,14 @@ class Block:
     @property
     def file_uploader(self) -> WidgetList[FileUploader]:
         return WidgetList(self.get("file_uploader"))  # type: ignore
+
+    @property
+    def grid(self) -> BlockList[Grid]:
+        """``st.grid`` blocks.
+
+        ``grid.cell()`` is a flex container and is not included here.
+        """
+        return BlockList([e for e in self if isinstance(e, Grid) and e is not self])
 
     @property
     def form(self) -> BlockList[Block]:
@@ -3177,9 +3803,10 @@ class Block:
         ``datetime_input`` vs ``date_time_input``) are accepted. Node type
         names (usually the proto field name) keep working. ``pills`` /
         ``segmented_control`` / ``container`` / ``form`` /
-        ``form_submit_button`` / ``expander`` / ``tabs`` / ``columns`` /
-        ``status`` / ``chat_message`` use the same filtering as the matching
-        attributes.
+        ``form_submit_button`` / ``data_editor`` / ``expander`` / ``tabs`` /
+        ``columns`` / ``status`` / ``chat_message`` / ``grid`` use the same
+        filtering as the matching attributes. ``grid_container`` is the node
+        type for ``st.grid``.
         """
         if element_type == "pills":
             return list(self.pills)
@@ -3187,10 +3814,14 @@ class Block:
             return list(self.segmented_control)
         if element_type == "container":
             return list(self.container)
+        if element_type == "grid":
+            return list(self.grid)
         if element_type == "form":
             return list(self.form)
         if element_type == "form_submit_button":
             return list(self.form_submit_button)
+        if element_type == "data_editor":
+            return list(self.data_editor)
         if element_type == "chat_message":
             return list(self.chat_message)
         if element_type in {"columns", "column"}:
@@ -3266,7 +3897,7 @@ def format_dict(d: dict[Any, Any]) -> str:
 
 @dataclass(repr=False)
 class SpecialBlock(Block):
-    """Base class for the sidebar and main body containers."""
+    """Base class for the root containers: main body, sidebar, event, and bottom."""
 
     def __init__(
         self,
@@ -3310,6 +3941,122 @@ class ChatMessage(Block):
         self.avatar = proto.avatar
 
 
+# Public gap names. None is the "no gap" value, matching GapSize.NONE.
+_GAP_SIZE_TO_PUBLIC: Final[dict[int, str | None]] = {
+    GapSize.NONE: None,
+    GapSize.XXSMALL: "xxsmall",
+    GapSize.XSMALL: "xsmall",
+    GapSize.SMALL: "small",
+    GapSize.MEDIUM: "medium",
+    GapSize.LARGE: "large",
+    GapSize.XLARGE: "xlarge",
+    GapSize.XXLARGE: "xxlarge",
+}
+
+GapValue: TypeAlias = str | int | None
+GridSizeValue: TypeAlias = int | float | str
+
+
+def _public_gap_value(gap_config: Any) -> GapValue:
+    """Rebuild a public ``gap`` argument from a ``GapConfig``."""
+    spec = gap_config.WhichOneof("gap_spec")
+    if spec == "pixel_gap":
+        return int(gap_config.pixel_gap)
+    if spec == "gap_size":
+        return _GAP_SIZE_TO_PUBLIC.get(gap_config.gap_size, "small")
+    return "small"
+
+
+def _public_width(width_config: Any) -> GridSizeValue:
+    """Rebuild a width argument. An unset config is the grid default, stretch."""
+    spec = width_config.WhichOneof("width_spec") if width_config is not None else None
+    if spec == "pixel_width":
+        return int(width_config.pixel_width)
+    if spec == "rem_width":
+        return float(width_config.rem_width)
+    if spec == "use_content":
+        return "content"
+    return "stretch"
+
+
+def _public_height(height_config: Any) -> GridSizeValue:
+    """Rebuild a height argument. An unset config is the grid default, content."""
+    spec = (
+        height_config.WhichOneof("height_spec") if height_config is not None else None
+    )
+    if spec == "pixel_height":
+        return int(height_config.pixel_height)
+    if spec == "rem_height":
+        return float(height_config.rem_height)
+    if spec == "use_stretch":
+        return "stretch"
+    return "content"
+
+
+@dataclass(repr=False)
+class Grid(Block):
+    """A representation of ``st.grid``.
+
+    ``grid.cell()`` is a separate flex container and is not a ``Grid``.
+    """
+
+    type: str = field(repr=False)
+    proto: BlockProto.GridContainer = field(repr=False)
+    # Not `columns`: Block.columns is the nested st.columns collection.
+    column_count: int | str
+    wrap: bool
+    border: bool
+    row_height: int | str
+    min_column_width: int | str
+    gap: GapValue | tuple[GapValue, GapValue]
+    vertical_alignment: str
+    dense: bool
+    width: GridSizeValue
+    height: GridSizeValue
+
+    def __init__(
+        self,
+        proto: BlockProto.GridContainer,
+        root: ElementTree,
+        *,
+        block: BlockProto | None = None,
+    ) -> None:
+        # Pass the sub-message and the node type into Block so this class
+        # does not assign `proto` or `type` again. WhichOneof("type") does
+        # not apply to the grid sub-message.
+        super().__init__(cast("BlockProto", proto), root, type="grid_container")
+        self.column_count = proto.columns if proto.HasField("columns") else "auto"
+        self.wrap = proto.wrap if proto.HasField("wrap") else True
+        self.border = bool(proto.border)
+        self.min_column_width = (
+            proto.min_column_width_px
+            if proto.HasField("min_column_width_px")
+            else "auto"
+        )
+        row_gap = _public_gap_value(proto.row_gap_config)
+        column_gap = _public_gap_value(proto.column_gap_config)
+        self.gap = row_gap if row_gap == column_gap else (row_gap, column_gap)
+        alignment = type(proto).VerticalAlignment
+        if proto.vertical_alignment == alignment.CENTER:
+            self.vertical_alignment = "center"
+        elif proto.vertical_alignment == alignment.BOTTOM:
+            self.vertical_alignment = "bottom"
+        else:
+            self.vertical_alignment = "top"
+        self.dense = bool(proto.dense)
+        # Width and height live on the parent block, same as the block id.
+        self.width = _public_width(None if block is None else block.width_config)
+        self.height = _public_height(None if block is None else block.height_config)
+        # FIXED is the pixel row-height mode. Anything else surfaces as
+        # "content".
+        if proto.row_height_mode == type(proto).RowHeightMode.FIXED and proto.HasField(
+            "row_height_config"
+        ):
+            self.row_height = proto.row_height_config.pixel_height
+        else:
+            self.row_height = "content"
+
+
 @dataclass(repr=False)
 class Column(Block):
     """A representation of a column within ``st.columns``."""
@@ -3318,6 +4065,8 @@ class Column(Block):
     proto: BlockProto.Column = field(repr=False)
     weight: float
     gap: str | None
+    # Named show_divider because Block.divider already returns nested st.divider elements.
+    show_divider: bool
 
     # Mapping from GapSize enum to string
     _GAP_SIZE_TO_STRING: ClassVar[dict[int, str | None]] = {
@@ -3342,6 +4091,7 @@ class Column(Block):
         self.type = "column"
         self.weight = proto.weight
         self.gap = self._GAP_SIZE_TO_STRING.get(proto.gap_config.gap_size)
+        self.show_divider = proto.show_divider
 
 
 @dataclass(repr=False)
@@ -3440,7 +4190,7 @@ def _unset_value_marker(node: Widget) -> tuple[str, Any]:
     Each widget class uses a different "not staged" marker: ``InitialValue``,
     ``None``, or ``False`` for buttons.
     """
-    if isinstance(node, (AudioInput, FileUploader)):
+    if isinstance(node, (AudioInput, CameraInput, FileUploader)):
         return ("_files", InitialValue())
     if isinstance(node, (Button, DownloadButton)):
         return ("_value", False)
@@ -3468,13 +4218,36 @@ def _has_pending_value(node: Widget) -> bool:
     """Return True if the test staged a value on this widget since the last run.
 
     ``None`` is a real staged value for widgets whose unset marker is
-    ``InitialValue`` (for example ``selectbox.select_index(None)``).
+    ``InitialValue`` (for example ``selectbox.select_index(None)``). Files
+    staged on a chat input count too, since they submit without text.
     """
+    if isinstance(node, ChatInput) and node._get_files_to_register():
+        return True
     attr, sentinel = _unset_value_marker(node)
     current = getattr(node, attr)
     if isinstance(sentinel, InitialValue):
         return not isinstance(current, InitialValue)
     return current is not sentinel
+
+
+def _interaction_fragment_id(tree: ElementTree, submitted: set[str]) -> str:
+    """Return the fragment to rerun for the staged interactions, or "" for all.
+
+    A browser reruns only the fragment holding the widget the user changed.
+    Interactions in several fragments, or outside any fragment, need a full
+    rerun. Widgets staged in an unsubmitted form, or with
+    ``on_change="ignore"``, don't trigger a rerun, so they don't count.
+    """
+    triggering_form_ids = {"", *submitted}
+    fragment_ids = {
+        node._fragment_id
+        for node in tree
+        if isinstance(node, Widget)
+        and _has_pending_value(node)
+        and _widget_form_id(node) in triggering_form_ids
+        and not getattr(node.proto, "ignore_rerun", False)
+    }
+    return fragment_ids.pop() if len(fragment_ids) == 1 else ""
 
 
 def _use_form_clear_defaults(
@@ -3575,6 +4348,12 @@ class ElementTree(Block):
         return s
 
     @property
+    def bottom(self) -> Block:
+        b = self[3]
+        assert isinstance(b, Block)
+        return b
+
+    @property
     def session_state(self) -> SafeSessionState:
         assert self._runner is not None
         # Widget internals need SafeSessionState; AppTest.session_state is the
@@ -3637,8 +4416,11 @@ class ElementTree(Block):
 
         submitted = _submitted_form_ids(self)
         form_clears = _form_clear_flags(self)
+        fragment_id = _interaction_fragment_id(self, submitted)
         widget_states = self.get_widget_states()
-        result = self._runner._run(widget_states, timeout=timeout)
+        result = self._runner._run(
+            widget_states, timeout=timeout, fragment_id=fragment_id
+        )
         _record_submitted_form_clears(self._runner, submitted, form_clears)
         return result
 
@@ -3658,6 +4440,7 @@ def parse_tree_from_messages(messages: list[ForwardMsg]) -> ElementTree:
         0: SpecialBlock(type="main", root=root, proto=None),
         1: SpecialBlock(type="sidebar", root=root, proto=None),
         2: SpecialBlock(type="event", root=root, proto=None),
+        3: SpecialBlock(type="bottom", root=root, proto=None),
     }
 
     for msg in messages:
@@ -3707,12 +4490,16 @@ def parse_tree_from_messages(messages: list[ForwardMsg]) -> ElementTree:
                 new_node = DateTimeInput(elt.date_time_input, root=root)
             elif ty == "download_button":
                 new_node = DownloadButton(elt.download_button, root=root)
+            elif ty == "echarts_chart":
+                new_node = EChartsChart(elt.echarts_chart, root=root)
             elif ty == "exception":
                 new_node = Exception(elt.exception, root=root)
             elif ty == "feedback":
                 new_node = Feedback(elt.feedback, root=root)
             elif ty == "audio_input":
                 new_node = AudioInput(elt.audio_input, root=root)
+            elif ty == "camera_input":
+                new_node = CameraInput(elt.camera_input, root=root)
             elif ty == "file_uploader":
                 new_node = FileUploader(elt.file_uploader, root=root)
             elif ty == "heading":
@@ -3788,11 +4575,15 @@ def parse_tree_from_messages(messages: list[ForwardMsg]) -> ElementTree:
                 new_node = Toast(elt.toast, root=root)
             else:
                 new_node = UnknownElement(elt, root=root)
+            if isinstance(new_node, Widget):
+                new_node._fragment_id = delta.fragment_id
         elif delta.WhichOneof("type") == "add_block":
             block = delta.add_block
             bty = block.WhichOneof("type")
             if bty == "chat_message":
                 new_node = ChatMessage(block.chat_message, root=root)
+            elif bty == "grid_container":
+                new_node = Grid(block.grid_container, root=root, block=block)
             elif bty == "column":
                 new_node = Column(block.column, root=root)
             elif bty == "expandable":

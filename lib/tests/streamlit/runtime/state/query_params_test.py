@@ -21,8 +21,8 @@ from parameterized import parameterized
 
 from streamlit.errors import StreamlitAPIException
 from streamlit.runtime.state.query_params import (
-    _CLIENT_STATE_QUERY_STRING_MAX_FIELDS,
-    _CLIENT_STATE_QUERY_STRING_MAX_LENGTH,
+    CLIENT_STATE_QUERY_STRING_MAX_FIELDS,
+    CLIENT_STATE_QUERY_STRING_MAX_LENGTH,
     QueryParams,
     _coerce_value_for_query_url,
     _set_item_in_dict,
@@ -318,6 +318,14 @@ class QueryParamsMethodTests(DeltaGeneratorTestCase):
         assert len(self.forward_msg_queue) == 1
         message = self.get_message_from_queue(0)
         assert message.page_info_changed.query_string == "foo=bar&baz=test"
+
+    def test_from_dict_restores_params_on_non_streamlit_error(self) -> None:
+        """Test that from_dict restores the params on any exception."""
+        old_value = self.query_params._query_params.copy()
+        with pytest.raises(TypeError):
+            self.query_params.from_dict(12345)  # type: ignore[arg-type]
+        assert self.query_params._query_params == old_value
+        assert len(self.forward_msg_queue) == 0
 
     def test_from_dict_raises_error_with_embed_key(self):
         with pytest.raises(StreamlitAPIException):
@@ -1044,6 +1052,22 @@ class WidgetBindingTest(DeltaGeneratorTestCase):
         """Test that get_binding_for_widget returns None for unknown widgets."""
         assert self.query_params.get_binding_for_widget("unknown") is None
 
+    def test_widget_ids_bound_in_filters_by_script_hash(self) -> None:
+        """Test that widget_ids_bound_in only returns widgets from that script."""
+        for widget_id, script_hash in [
+            ("main_widget", "main_hash"),
+            ("page_widget", "page_hash"),
+        ]:
+            self.query_params.bind_widget(
+                param_key=widget_id,
+                widget_id=widget_id,
+                value_type="string_value",
+                script_hash=script_hash,
+            )
+
+        assert self.query_params.widget_ids_bound_in("main_hash") == {"main_widget"}
+        assert self.query_params.widget_ids_bound_in("unknown") == frozenset()
+
 
 class ProtectedParamsBindingTest(DeltaGeneratorTestCase):
     """Tests for protected query parameter binding behavior."""
@@ -1129,6 +1153,71 @@ class DirectManipulationProtectionTest(DeltaGeneratorTestCase):
         self.query_params.unbind_widget("widget_123")
         self.query_params.clear()
         assert len(self.query_params) == 0
+
+    def test_replace_unbound_keeps_bound_and_embed_params(self) -> None:
+        """Test that replace_unbound only replaces unbound, non-embed params."""
+        self.query_params._query_params["embed"] = "true"
+        self.query_params.replace_unbound({"new_key": "value"})
+        assert self.query_params._query_params == {
+            "bound_key": "value",
+            "embed": "true",
+            "new_key": "value",
+        }
+        assert len(self.forward_msg_queue) == 1
+        message = self.get_message_from_queue(0)
+        assert (
+            message.page_info_changed.query_string
+            == "bound_key=value&embed=true&new_key=value"
+        )
+
+    def test_replace_unbound_without_params_clears_unbound_params(self) -> None:
+        """Test that replace_unbound with no params only removes unbound params."""
+        self.query_params.replace_unbound()
+        assert self.query_params._query_params == {"bound_key": "value"}
+        assert len(self.forward_msg_queue) == 1
+        message = self.get_message_from_queue(0)
+        assert message.page_info_changed.query_string == "bound_key=value"
+
+    def test_replace_unbound_raises_for_bound_key_and_keeps_params(self) -> None:
+        """Test that replace_unbound refuses bound keys and restores the params."""
+        with pytest.raises(StreamlitAPIException, match="bound to a widget"):
+            self.query_params.replace_unbound({"bound_key": "new", "new_key": "x"})
+        assert self.query_params._query_params == {
+            "bound_key": "value",
+            "unbound_key": "other",
+        }
+        assert len(self.forward_msg_queue) == 0
+
+    def test_from_dict_keeps_bound_params_and_replaces_unbound(self) -> None:
+        """Test that from_dict replaces unbound params and keeps bound ones."""
+        self.query_params.from_dict({"new_key": "x"})
+        assert self.query_params._query_params == {
+            "bound_key": "value",
+            "new_key": "x",
+        }
+        assert len(self.forward_msg_queue) == 1
+        message = self.get_message_from_queue(0)
+        assert message.page_info_changed.query_string == "bound_key=value&new_key=x"
+
+    def test_from_dict_raises_for_bound_key_and_keeps_params(self) -> None:
+        """Test that from_dict refuses to set a bound key and restores the params."""
+        with pytest.raises(StreamlitAPIException, match="bound to a widget"):
+            self.query_params.from_dict({"bound_key": "new", "new_key": "x"})
+        assert self.query_params._query_params == {
+            "bound_key": "value",
+            "unbound_key": "other",
+        }
+        assert len(self.forward_msg_queue) == 0
+
+    def test_replace_unbound_restores_params_on_non_streamlit_error(self) -> None:
+        """Test that replace_unbound restores the params on any exception."""
+        with pytest.raises(TypeError):
+            self.query_params.replace_unbound(12345)  # type: ignore[arg-type]
+        assert self.query_params._query_params == {
+            "bound_key": "value",
+            "unbound_key": "other",
+        }
+        assert len(self.forward_msg_queue) == 0
 
 
 class InitialQueryParamsTest(DeltaGeneratorTestCase):
@@ -1419,10 +1508,10 @@ class PopulateFromQueryStringTest(DeltaGeneratorTestCase):
                 "too_many_fields",
                 "&".join(
                     f"key_{idx}=value"
-                    for idx in range(_CLIENT_STATE_QUERY_STRING_MAX_FIELDS + 1)
+                    for idx in range(CLIENT_STATE_QUERY_STRING_MAX_FIELDS + 1)
                 ),
             ),
-            ("too_long", "foo=" + ("x" * (_CLIENT_STATE_QUERY_STRING_MAX_LENGTH + 1))),
+            ("too_long", "foo=" + ("x" * (CLIENT_STATE_QUERY_STRING_MAX_LENGTH + 1))),
         ]
     )
     def test_populate_ignores_unsafe_query_string(
@@ -1441,10 +1530,10 @@ class PopulateFromQueryStringTest(DeltaGeneratorTestCase):
                 "too_many_fields",
                 "&".join(
                     f"key_{idx}=value"
-                    for idx in range(_CLIENT_STATE_QUERY_STRING_MAX_FIELDS + 1)
+                    for idx in range(CLIENT_STATE_QUERY_STRING_MAX_FIELDS + 1)
                 ),
             ),
-            ("too_long", "foo=" + ("x" * (_CLIENT_STATE_QUERY_STRING_MAX_LENGTH + 1))),
+            ("too_long", "foo=" + ("x" * (CLIENT_STATE_QUERY_STRING_MAX_LENGTH + 1))),
         ]
     )
     def test_set_initial_query_params_ignores_unsafe_query_string(
@@ -1650,10 +1739,10 @@ class RemoveStaleBindingsTest(DeltaGeneratorTestCase):
     [
         pytest.param("", id="empty"),
         pytest.param("foo=bar&baz=qux", id="normal"),
-        pytest.param("x" * _CLIENT_STATE_QUERY_STRING_MAX_LENGTH, id="length_at_limit"),
+        pytest.param("x" * CLIENT_STATE_QUERY_STRING_MAX_LENGTH, id="length_at_limit"),
         pytest.param(
             "&".join(
-                f"k{idx}=v" for idx in range(_CLIENT_STATE_QUERY_STRING_MAX_FIELDS)
+                f"k{idx}=v" for idx in range(CLIENT_STATE_QUERY_STRING_MAX_FIELDS)
             ),
             id="fields_at_limit",
         ),
@@ -1667,10 +1756,10 @@ def test_sanitize_query_string_keeps_safe_input(query_string: str) -> None:
 @pytest.mark.parametrize(
     "query_string",
     [
-        pytest.param("x" * (_CLIENT_STATE_QUERY_STRING_MAX_LENGTH + 1), id="too_long"),
+        pytest.param("x" * (CLIENT_STATE_QUERY_STRING_MAX_LENGTH + 1), id="too_long"),
         pytest.param(
             "&".join(
-                f"k{idx}=v" for idx in range(_CLIENT_STATE_QUERY_STRING_MAX_FIELDS + 1)
+                f"k{idx}=v" for idx in range(CLIENT_STATE_QUERY_STRING_MAX_FIELDS + 1)
             ),
             id="too_many_fields",
         ),

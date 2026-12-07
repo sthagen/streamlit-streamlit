@@ -24,7 +24,7 @@ from playwright.sync_api import Frame, FrameLocator, Locator, Page, expect
 from e2e_playwright.conftest import wait_for_app_loaded, wait_for_app_run, wait_until
 
 # Meta = Apple's Command Key; for complete list see https://developer.mozilla.org/en-US/docs/Web/API/UI_Events/Keyboard_event_key_values#special_values
-COMMAND_KEY = "Meta" if platform.system() == "Darwin" else "Control"  # ty: ignore[unresolved-attribute]
+COMMAND_KEY = "Meta" if platform.system() == "Darwin" else "Control"  # ty: ignore[missing-attribute]
 
 
 class LocatorContext(Protocol):
@@ -310,9 +310,9 @@ def select_selectbox_option(
     # Wait for the React component to be fully initialized before interacting
     selectbox_input.wait_for(state="visible")
     selectbox_input.click()
-    # ArrowDown ensures the dropdown opens reliably (backup for pointer-triggered open).
-    # Note: this shifts focus to the first option, so the initially-selected item
-    # will not be highlighted when the dropdown first opens.
+    # ArrowDown is a backup open. The Enter target is already active (the
+    # current value, or the first option when the input is empty), so this
+    # key moves to the next row. The helper then filters and clicks by name.
     selectbox_input.press("ArrowDown")
 
     # Wait for dropdown to be visible before typing
@@ -413,6 +413,9 @@ def type_date(date_input_field: Locator, *parts: str, commit: bool = True) -> No
         Pass 3 parts for a single-date field, 6 for a range field (start +
         end segments), e.g.
         ``type_date(field, "1970", "01", "02")`` for a `YYYY/MM/DD` field.
+        Each part must match the rendered segment text exactly (zero-padded
+        months/days and a 4-digit year for current callers), because the
+        helper waits with ``to_have_text(part)`` before the next keystroke.
 
     commit : bool
         If True (default), press Escape after typing to close the popover and
@@ -422,9 +425,37 @@ def type_date(date_input_field: Locator, *parts: str, commit: bool = True) -> No
     """
     spinbuttons = date_input_field.get_by_role("spinbutton")
     for i, part in enumerate(parts):
-        spinbuttons.nth(i).press_sequentially(part)
+        target = spinbuttons.nth(i)
+        target.press_sequentially(part)
+        # Wait for React Aria to paint the digits before the next segment or
+        # Escape. Otherwise close/blur can run before the last bound exists.
+        expect(target).to_have_text(part)
     if commit:
         date_input_field.page.keyboard.press("Escape")
+
+
+def clear_date_segments(date_input_field: Locator) -> None:
+    """Backspace every segment of a date or datetime field, then press Escape.
+
+    Escape closes the popover and tries to commit the empty field: optional
+    fields commit it, required fields block it, and fields with a non-empty
+    default revert.
+
+    Parameters
+    ----------
+    date_input_field : Locator
+        The segmented field container (``stDateInputField`` or
+        ``stDateTimeInputField``).
+    """
+    page = date_input_field.page
+    spinbuttons = date_input_field.get_by_role("spinbutton")
+    for i in range(spinbuttons.count()):
+        spinbuttons.nth(i).click()
+        # Four presses cover the year segment; extra presses are harmless
+        # after a segment is empty.
+        for _ in range(4):
+            page.keyboard.press("Backspace")
+    page.keyboard.press("Escape")
 
 
 def paste_into(locator: Locator, text: str) -> None:
@@ -1729,6 +1760,49 @@ def goto_app(page: Page, url: str) -> None:
     """
     page.goto(url)
     wait_for_app_loaded(page)
+
+
+def flush_print_media_change(page: Page) -> None:
+    """Yield one task after ``emulate_media`` changes the media.
+
+    Playwright queues media-query ``change`` events for the next task. Yielding
+    delivers them before assertions read the printed layout.
+
+    Parameters
+    ----------
+    page : Page
+        The page that emulates print media.
+    """
+    page.evaluate("() => new Promise(resolve => setTimeout(resolve, 0))")
+
+
+def start_browser_print(page: Page) -> None:
+    """Enter print the way a browser does: ``beforeprint``, then print media.
+
+    A browser fires ``beforeprint`` while screen media is still active and
+    switches to print afterwards. Print colors are forced, as in a PDF.
+
+    Parameters
+    ----------
+    page : Page
+        The page to print.
+    """
+    page.evaluate("() => window.dispatchEvent(new Event('beforeprint'))")
+    page.emulate_media(media="print", forced_colors="active")
+    flush_print_media_change(page)
+
+
+def end_browser_print(page: Page) -> None:
+    """Fire ``afterprint`` and restore screen media.
+
+    Parameters
+    ----------
+    page : Page
+        The page that was printed.
+    """
+    page.evaluate("() => window.dispatchEvent(new Event('afterprint'))")
+    page.emulate_media(media="screen", forced_colors="none")
+    flush_print_media_change(page)
 
 
 def get_metric(locator: Locator | Page, label: str | re.Pattern[str]) -> Locator:

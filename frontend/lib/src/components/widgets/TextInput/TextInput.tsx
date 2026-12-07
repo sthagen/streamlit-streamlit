@@ -35,6 +35,7 @@ import { getLogger } from "loglevel"
 import { TextField } from "react-aria-components"
 
 import { TextInput as TextInputProto } from "@streamlit/protobuf"
+import { isNullOrEmptyString } from "@streamlit/utils"
 
 import { ScriptRunContext } from "~lib/components/core/ScriptRunContext"
 import {
@@ -44,7 +45,10 @@ import {
 import Icon from "~lib/components/shared/Icon/Icon"
 import InputInstructions from "~lib/components/shared/InputInstructions/InputInstructions"
 import Tooltip, { Placement } from "~lib/components/shared/Tooltip/Tooltip"
-import { requiredFieldError } from "~lib/components/widgets/BaseWidget/requiredField"
+import {
+  isRequiredEmptyText,
+  requiredFieldError,
+} from "~lib/components/widgets/BaseWidget/requiredField"
 import { WidgetLabel } from "~lib/components/widgets/BaseWidget/WidgetLabel"
 import { WidgetLabelHelpIcon } from "~lib/components/widgets/BaseWidget/WidgetLabelHelpIcon"
 import {
@@ -81,7 +85,6 @@ import {
   compileTextInputValidationRegex,
   getInvalidTextInputMessage,
   INVALID_TEXT_INPUT_MESSAGE,
-  isRequiredEmptyText,
   passesTextInputValidation,
 } from "./validation"
 
@@ -219,7 +222,7 @@ function TextInput({
     setHasRequiredError(false)
   }, [element.default, setDirtyAndRef])
 
-  const queryParamBinding = element.queryParamKey
+  const queryParamBinding = !isNullOrEmptyString(element.queryParamKey)
     ? {
         paramKey: element.queryParamKey,
         valueType: "string_value" as const,
@@ -332,8 +335,10 @@ function TextInput({
   // the displayed error defensively so it's never shown without an active
   // config. The user-error message is derived from the current
   // `element.validateMessage` so it stays in sync when only the message changes.
-  // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- blank validation message uses the generated fallback
-  const customMessage = element.validateMessage || undefined
+  // A blank validation message uses the generated fallback.
+  const customMessage = isNullOrEmptyString(element.validateMessage)
+    ? undefined
+    : element.validateMessage
   const userError = hasUserError
     ? (customMessage ??
       (validateRegex
@@ -416,7 +421,7 @@ function TextInput({
         return true
       }
 
-      if (configError) {
+      if (configError !== null) {
         return false
       }
 
@@ -556,7 +561,7 @@ function TextInput({
     (e: FocusEvent<HTMLInputElement>): void => {
       // When keyboard Tab moves focus to the password toggle, focus stays
       // within the widget — don't commit yet, the user is still composing.
-      if (elementRef.current?.contains(e.relatedTarget)) {
+      if (elementRef.current?.contains(e.relatedTarget) === true) {
         setFocused(false)
         return
       }
@@ -599,8 +604,26 @@ function TextInput({
     cancelLiveCommit()
     setUiValueAndRef("")
     setHasUserError(false)
+    // Clearing uncommitted text over an empty committed value is not a
+    // change, so skip the commit (and its rerun), except:
+    // - inside a form, where a script write can change value without
+    //   replacing the text staged in the form
+    // - after a dirty edit dropped an incoming value, so Python does not keep
+    //   the dropped write
+    if (!inForm && value === "" && !droppedIncomingWhileDirtyRef.current) {
+      setDirtyAndRef(false)
+      return
+    }
+    droppedIncomingWhileDirtyRef.current = false
     commitWidgetValue("")
-  }, [cancelLiveCommit, commitWidgetValue, setUiValueAndRef])
+  }, [
+    cancelLiveCommit,
+    commitWidgetValue,
+    inForm,
+    setDirtyAndRef,
+    setUiValueAndRef,
+    value,
+  ])
 
   const onChange = useOnInputChange({
     formId,
@@ -686,7 +709,7 @@ function TextInput({
   // given regex is fixed for a widget's identity, so this logs once per distinct
   // config error.
   useEffect(() => {
-    if (configError) {
+    if (configError !== null) {
       LOG.error(configError)
     }
   }, [configError])
@@ -765,8 +788,8 @@ function TextInput({
             data-testid="stTextInputField"
             aria-label={element.label}
             aria-required={element.required ? true : undefined}
-            aria-invalid={displayedError ? true : undefined}
-            aria-describedby={displayedError ? errorId : undefined}
+            aria-invalid={displayedError !== null ? true : undefined}
+            aria-describedby={displayedError !== null ? errorId : undefined}
             value={uiValue ?? ""}
             placeholder={placeholder}
             type={showPassword ? "text" : getTypeString(element)}
@@ -787,7 +810,7 @@ function TextInput({
             onCompositionEnd={handleCompositionEnd}
           />
           <StyledEndEnhancers>
-            {displayedError && (
+            {displayedError !== null && (
               <StyledErrorEnhancer data-testid="stTextInputErrorIcon">
                 <Tooltip
                   content={displayedError}
@@ -835,7 +858,7 @@ function TextInput({
           </StyledEndEnhancers>
         </StyledInputRoot>
       </TextField>
-      {displayedError && (
+      {displayedError !== null && (
         // The error message is shown visually in a tooltip on hover. The tooltip
         // trigger isn't focusable, so we also expose the message to assistive
         // tech via a visually hidden, aria-describedby-linked alert.
@@ -898,7 +921,7 @@ function updateWidgetMgrState(
  * Maps each `TextInputProto.Type` enum value to its native DOM `<input type>`.
  * `PHONE` is the only entry whose DOM type (`"tel"`) differs from its name.
  */
-const DOM_INPUT_TYPE_BY_PROTO: Record<number, string> = {
+const DOM_INPUT_TYPE_BY_PROTO: Partial<Record<number, string>> = {
   [TextInputProto.Type.DEFAULT]: "text",
   [TextInputProto.Type.PASSWORD]: "password",
   [TextInputProto.Type.EMAIL]: "email",

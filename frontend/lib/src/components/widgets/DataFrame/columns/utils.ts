@@ -24,7 +24,7 @@ import {
   type TextCell,
 } from "@glideapps/glide-data-grid"
 import { Vector } from "apache-arrow"
-import { isString, merge, toString } from "lodash-es"
+import { isPlainObject, isString, merge, toString } from "lodash-es"
 import moment from "moment"
 import "moment-duration-format"
 import "moment-timezone"
@@ -175,6 +175,20 @@ export function hasTooltip(cell: BaseGridCell): cell is CellWithTooltip {
     Object.hasOwn(cell, "tooltip") && (cell as CellWithTooltip).tooltip !== ""
   )
 }
+/** Default token drawn for a missing value (null, NaN, etc.). */
+export const DEFAULT_MISSING_PLACEHOLDER = "None"
+
+/**
+ * Column kinds that draw their own missing-value state (usually an empty
+ * cell) instead of the missing placeholder.
+ */
+export const SELF_DRAWN_MISSING_KINDS: ReadonlySet<string> = new Set([
+  "checkbox",
+  "line_chart",
+  "bar_chart",
+  "progress",
+])
+
 /**
  * Interface used for indicating if a cell contains no value.
  */
@@ -316,7 +330,7 @@ export function mergeColumnParameters<T = Record<string, unknown>>(
   }
 
   if (isNullOrUndefined(userParams)) {
-    return (defaultParams || {}) as T
+    return defaultParams as T
   }
 
   return merge(defaultParams, userParams) as T
@@ -371,11 +385,20 @@ export function toSafeArray(data: unknown): unknown[] {
       return [toSafeString(parsedData)]
     }
 
-    return parsedData.map((value: unknown) =>
-      ["string", "number", "boolean", "null"].includes(typeof value)
-        ? value
-        : toSafeString(value)
-    )
+    return parsedData.map((value: unknown) => {
+      if (["string", "number", "boolean", "null"].includes(typeof value)) {
+        return value
+      }
+      // Dict items (e.g. a list of structs) would otherwise show as
+      // "[object Object]". Arrow adds every key of the list's structs to each
+      // item, so drop the null values like `st.table` does.
+      if (isPlainObject(value)) {
+        return JSON.stringify(value, (_key, item: unknown) =>
+          item === null ? undefined : item
+        )
+      }
+      return toSafeString(value)
+    })
   } catch {
     return [toSafeString(data)]
   }
@@ -712,7 +735,7 @@ const LINE_BREAK_REGEX = new RegExp(/(\r\n|\n|\r)/gm)
  */
 export function removeLineBreaks(text: string): string {
   if (text.includes("\n")) {
-    return text.replace(LINE_BREAK_REGEX, " ")
+    return text.replaceAll(LINE_BREAK_REGEX, " ")
   }
   return text
 }

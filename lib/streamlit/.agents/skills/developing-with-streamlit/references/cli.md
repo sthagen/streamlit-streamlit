@@ -74,6 +74,8 @@ streamlit run app.py --client.showErrorDetails=none
 streamlit run app.py --theme.primaryColor=blue
 ```
 
+Nested theme flags follow the same pattern, for example `--theme.sidebar.backgroundColor` or `--theme.light.primaryColor`. Prefer `.streamlit/config.toml` for persistent themes. See `theme.md` for section inheritance, shared `theme.base` files, and `STREAMLIT_THEME_*` names.
+
 ### Combining multiple options
 
 ```bash
@@ -167,7 +169,7 @@ streamlit skills --global --yes
 The `streamlit skills` command installs bundled Streamlit skills that help AI coding assistants (Claude Code, Cursor, etc.) build better Streamlit applications.
 
 - **Project mode (default):** Installs skills via symlinks for the current project.
-- **Global mode (`--global`):** Installs a meta skill that gets applied for all projects.
+- **Global mode (`--global`):** Installs a meta skill that gets applied for all projects. Starting an app with a newer Streamlit release updates an unmodified global install automatically; headless starts (`--server.headless=true`, the default on Linux without a display) skip this. Editing the copy or replacing it with a symlink stops these updates.
 
 ## Configuration precedence
 

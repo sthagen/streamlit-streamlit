@@ -67,6 +67,7 @@ import {
   isHostConfigBypassEnabled,
   type LibConfig,
   parseUriIntoBaseParts,
+  type ReceivedMessageSize,
   type StreamlitEndpoints,
 } from "@streamlit/connection"
 import {
@@ -168,6 +169,12 @@ import {
   includeIfDefined,
   reconcileHostConfigValues,
 } from "./util/hostConfigHelpers"
+import { ReceivedMessagesTracker } from "./util/ReceivedMessagesTracker"
+import {
+  getFinishedRun,
+  getRunIdentity,
+  type RunIdentity,
+} from "./util/runIdentity"
 import type { ThemeManager } from "./util/useThemeManager"
 
 // vite config builds global variable PACKAGE_METADATA
@@ -272,6 +279,23 @@ interface State {
 
 export const LOG = getLogger("App")
 
+/**
+ * Returns a new_session's run identity, or a placeholder full-app run when the
+ * message has none (an old recorded stream, or a backend from another build).
+ * The placeholder is a fresh ID, never INITIAL_SCRIPT_RUN_ID, because that ID
+ * makes the app report that no script has run yet.
+ */
+function getNewSessionRunIdentity(
+  metadata?: ForwardMsgMetadata | null
+): RunIdentity {
+  const runIdentity = getRunIdentity(metadata)
+  if (runIdentity) {
+    return runIdentity
+  }
+  LOG.error("Received a new_session message without run identity metadata.")
+  return { scriptRunId: generateUID(), fragmentIds: [] }
+}
+
 declare global {
   interface Window {
     streamlitDebug: {
@@ -301,6 +325,8 @@ export class App extends PureComponent<Props, State> {
   private readonly sessionInfo = new SessionInfo()
 
   private readonly metricsMgr = new MetricsManager(this.sessionInfo)
+
+  private readonly receivedMessagesTracker = new ReceivedMessagesTracker()
 
   private readonly sessionEventDispatcher = new SessionEventDispatcher()
 
@@ -408,11 +434,12 @@ export class App extends PureComponent<Props, State> {
   private inFlightSkillsInstall: Promise<string | undefined> | null = null
 
   private get skillsCalloutEnvEligible(): boolean {
-    if (this.cachedSkillsCalloutEnvEligible === undefined) {
-      this.cachedSkillsCalloutEnvEligible =
-        isLocalhost() && !isEmbed() && localStorageAvailable()
-    }
-    return this.cachedSkillsCalloutEnvEligible
+    // A stored false is a real cached answer, so only fill an unset value.
+    const eligible =
+      this.cachedSkillsCalloutEnvEligible ??
+      (isLocalhost() && !isEmbed() && localStorageAvailable())
+    this.cachedSkillsCalloutEnvEligible = eligible
+    return eligible
   }
 
   public constructor(props: Props) {
@@ -480,7 +507,7 @@ export class App extends PureComponent<Props, State> {
       pageLinkBaseUrl: "",
       // Initialize from URL so bound widget params from shared links are
       // preserved on first page navigation (before handlePageInfoChanged fires).
-      queryParams: normalizeQueryString(window.location?.search ?? ""),
+      queryParams: normalizeQueryString(window.location.search),
       deployedAppMetadata: {},
       libConfig: {},
       appConfig: {},
@@ -764,7 +791,7 @@ export class App extends PureComponent<Props, State> {
           // deprecated setAnonymousCrossOriginPropertyOnMediaElements (if true, use "anonymous")
           resourceCrossOriginMode:
             resourceCrossOriginMode ??
-            (setAnonymousCrossOriginPropertyOnMediaElements
+            (setAnonymousCrossOriginPropertyOnMediaElements === true
               ? "anonymous"
               : undefined),
         }
@@ -896,7 +923,7 @@ export class App extends PureComponent<Props, State> {
   ): void {
     // Show dialog only if blockErrorDialogs host config is false
     const { blockErrorDialogs } = this.state.appConfig
-    if (!blockErrorDialogs) {
+    if (blockErrorDialogs !== true) {
       this.openDialog(newDialog)
     }
 
@@ -1093,7 +1120,7 @@ export class App extends PureComponent<Props, State> {
   }
 
   handleCustomParentMessage = (parentMessage: ParentMessage): void => {
-    if (this.state.appConfig.enableCustomParentMessages) {
+    if (this.state.appConfig.enableCustomParentMessages === true) {
       this.hostCommunicationMgr.sendMessageToHost({
         type: "CUSTOM_PARENT_MESSAGE",
         message: parentMessage.message,
@@ -1108,7 +1135,9 @@ export class App extends PureComponent<Props, State> {
   /**
    * Callback when we get a message from the server.
    */
-  handleMessage = (msgProto: ForwardMsg): void => {
+  handleMessage = (msgProto: ForwardMsg, size?: ReceivedMessageSize): void => {
+    this.receivedMessagesTracker.recordMessage(msgProto, size)
+
     // We don't have an immutableProto here, so we can't use
     // the dispatchOneOf helper
 
@@ -1131,7 +1160,10 @@ export class App extends PureComponent<Props, State> {
     try {
       dispatchProto(msgProto, "type", {
         newSession: (newSessionMsg: NewSession) =>
-          this.handleNewSession(newSessionMsg),
+          this.handleNewSession(
+            newSessionMsg,
+            msgProto.metadata as ForwardMsgMetadata
+          ),
         sessionStatusChanged: (msg: SessionStatus) =>
           this.handleSessionStatusChanged(msg),
         sessionEvent: (evtMsg: SessionEvent) =>
@@ -1139,7 +1171,7 @@ export class App extends PureComponent<Props, State> {
         delta: (deltaMsg: Delta) =>
           this.handleDeltaMsg(
             deltaMsg,
-            msgProto.metadata as ForwardMsgMetadata,
+            msgProto.metadata as ForwardMsgMetadata | null | undefined,
             msgProto.hash
           ),
         pageConfigChanged: (pageConfig: PageConfig) =>
@@ -1151,7 +1183,10 @@ export class App extends PureComponent<Props, State> {
         gitInfoChanged: (gitInfo: GitInfo) =>
           this.handleGitInfoChanged(gitInfo),
         scriptFinished: (status: ForwardMsg.ScriptFinishedStatus) =>
-          this.handleScriptFinished(status),
+          this.handleScriptFinished(
+            status,
+            msgProto.metadata as ForwardMsgMetadata
+          ),
         pageProfile: (pageProfile: PageProfile) =>
           this.handlePageProfileMsg(pageProfile),
         autoRerun: (autoRerun: AutoRerun) => this.handleAutoRerun(autoRerun),
@@ -1267,7 +1302,7 @@ export class App extends PureComponent<Props, State> {
       // Now that we allow multiple set page config calls, menu items are additive
       // for behavior consistency with other page config properties.
       this.setState((prevState: State) => {
-        if (menuItems.clearAboutMd) {
+        if (menuItems.clearAboutMd === true) {
           menuItems.aboutSectionMd = ""
         }
         return {
@@ -1350,13 +1385,14 @@ export class App extends PureComponent<Props, State> {
     this.metricsMgr.enqueue("pageProfile", {
       ...pageProfileObj,
       isFragmentRun: Boolean(pageProfileObj.isFragmentRun),
-      numPages: this.state.appPages?.length,
+      numPages: this.state.appPages.length,
       pageScriptHash: this.state.currentPageScriptHash,
-      activeTheme: this.props.theme?.activeTheme?.name,
+      activeTheme: this.props.theme.activeTheme.name,
       totalLoadTime: Math.round(
         (performance.now() - this.state.latestRunTime) * 1000
       ),
       browserInfo,
+      receivedMessages: this.receivedMessagesTracker.getRunTotals(),
     })
   }
 
@@ -1538,8 +1574,12 @@ export class App extends PureComponent<Props, State> {
   /**
    * Handler for ForwardMsg.newSession messages. This runs on each rerun
    * @param newSessionProto a NewSession protobuf
+   * @param metadata the ForwardMsg metadata, which carries the run identity
    */
-  handleNewSession = (newSessionProto: NewSession): void => {
+  handleNewSession = (
+    newSessionProto: NewSession,
+    metadata?: ForwardMsgMetadata | null
+  ): void => {
     const initialize = newSessionProto.initialize as Initialize
 
     if (this.hasStreamlitVersionChanged(initialize)) {
@@ -1569,20 +1609,23 @@ export class App extends PureComponent<Props, State> {
 
     const { appHash, currentPageScriptHash: prevPageScriptHash } = this.state
     const {
-      scriptRunId,
       name: scriptName,
       mainScriptPath,
-      fragmentIdsThisRun,
       pageScriptHash: newPageScriptHash,
       mainScriptHash,
     } = newSessionProto
+    const { scriptRunId, fragmentIds: fragmentIdsThisRun } =
+      getNewSessionRunIdentity(metadata)
 
     if (!fragmentIdsThisRun.length) {
       // This is a normal rerun, remove all the auto reruns intervals
       this.cleanupAutoReruns()
 
       const config = newSessionProto.config as Config
-      const themeInput = newSessionProto.customTheme as CustomThemeConfig
+      const themeInput = newSessionProto.customTheme as
+        | CustomThemeConfig
+        | null
+        | undefined
 
       this.processThemeInput(themeInput)
       this.setState({
@@ -1944,7 +1987,7 @@ export class App extends PureComponent<Props, State> {
     })
   }
 
-  createThemeHash = (themeInput?: CustomThemeConfig): string => {
+  createThemeHash = (themeInput?: CustomThemeConfig | null): string => {
     if (!themeInput) {
       // If themeInput is null, then we didn't receive a custom theme for this
       // app from the server. We use a hardcoded string literal for the
@@ -1965,7 +2008,7 @@ export class App extends PureComponent<Props, State> {
     return hashString(JSON.stringify(sorted))
   }
 
-  processThemeInput(themeInput: CustomThemeConfig): void {
+  processThemeInput(themeInput: CustomThemeConfig | null | undefined): void {
     const themeHash = this.createThemeHash(themeInput)
     if (themeHash === this.state.themeHash) {
       return
@@ -2035,18 +2078,38 @@ export class App extends PureComponent<Props, State> {
   /**
    * Handler for ForwardMsg.scriptFinished messages
    * @param status the ScriptFinishedStatus that the script finished with
+   * @param metadata the ForwardMsg metadata, which carries the identity of the
+   * run that finished and which of its fragments' output was delivered. A
+   * later run may already have started by the time this message is handled,
+   * so React state can't be used to name the finished run.
    */
-  handleScriptFinished(status: ForwardMsg.ScriptFinishedStatus): void {
+  handleScriptFinished(
+    status: ForwardMsg.ScriptFinishedStatus,
+    metadata?: ForwardMsgMetadata | null
+  ): void {
+    // A finish without identity only comes from the stop AppSession sends
+    // when handling a BackMsg exception. Later finishes, from the error run
+    // and from the script that was still running, carry identity and do this
+    // work. Widget completion, stale-node cleanup, and cache aging need the
+    // finished run, so they are skipped here rather than guessed from React
+    // state.
+    const finishedRun = getFinishedRun(metadata)
+
     // Bump a monotonic counter and snapshot the fragment IDs of the run that
     // just finished, so widgets (e.g. ChatInput) can react to the completion of
     // the specific full-script or fragment run they triggered. This runs before
     // the status-conditional handling below on purpose: the counter must bump
-    // for every finish status (including FINISHED_WITH_COMPILE_ERROR) so widgets
-    // re-enable even when a run ends with a compilation error.
-    this.setState(prevState => ({
-      scriptRunFinishedSequence: prevState.scriptRunFinishedSequence + 1,
-      scriptRunFinishedFragmentIds: prevState.fragmentIdsThisRun,
-    }))
+    // for every attributed finish status (including FINISHED_WITH_COMPILE_ERROR)
+    // so widgets re-enable even when a run ends with a compilation error.
+    if (finishedRun) {
+      this.setState(prevState => ({
+        scriptRunFinishedSequence: prevState.scriptRunFinishedSequence + 1,
+        // Widgets in a fragment whose output was dropped re-enable when that
+        // fragment's own rerun finishes.
+        scriptRunFinishedFragmentIds:
+          finishedRun.cleanupFragmentIds ?? finishedRun.fragmentIds,
+      }))
+    }
 
     // Clear history replaceState only on a real finish for the latest
     // requested run. An interrupt (FINISHED_EARLY_FOR_RERUN) from an older
@@ -2079,10 +2142,13 @@ export class App extends PureComponent<Props, State> {
         })
       })
 
+      const cleanupFragmentIds = finishedRun?.cleanupFragmentIds
       if (
-        status === ForwardMsg.ScriptFinishedStatus.FINISHED_SUCCESSFULLY ||
-        status ===
-          ForwardMsg.ScriptFinishedStatus.FINISHED_FRAGMENT_RUN_SUCCESSFULLY
+        finishedRun &&
+        cleanupFragmentIds &&
+        (status === ForwardMsg.ScriptFinishedStatus.FINISHED_SUCCESSFULLY ||
+          status ===
+            ForwardMsg.ScriptFinishedStatus.FINISHED_FRAGMENT_RUN_SUCCESSFULLY)
       ) {
         // Clear any stale elements left over from the previous run.
         // We only do that for completed runs, not for runs that were finished early
@@ -2091,13 +2157,23 @@ export class App extends PureComponent<Props, State> {
         // leftover elements will be cleared after finished successfully.
         // We also don't do this if our script had a compilation error and didn't
         // finish successfully.
+        // Skip a full-app cleanup once a later run has started (an error run
+        // sent while this run was still executing, whose finish has already
+        // cleaned up): it would drop that run's nodes. Fragment cleanup is
+        // safe, because any later write restamps the blocks on its path.
         this.setState(
-          ({ scriptRunId, fragmentIdsThisRun, elements }) => {
+          ({ elements, scriptRunId }) => {
+            if (
+              finishedRun.fragmentIds.length === 0 &&
+              scriptRunId !== finishedRun.scriptRunId
+            ) {
+              return null
+            }
             return {
-              // Apply any pending elements that haven't been applied.
               elements: elements.clearStaleNodes(
-                scriptRunId,
-                fragmentIdsThisRun
+                finishedRun.scriptRunId,
+                cleanupFragmentIds,
+                finishedRun.droppedFragmentIds
               ),
             }
           },
@@ -2114,6 +2190,7 @@ export class App extends PureComponent<Props, State> {
       // before a NewSession message is processed. This issue should not
       // disrupt users and is not a critical need for the message cache
       if (
+        cleanupFragmentIds &&
         this.connectionManager !== null &&
         status !== ForwardMsg.ScriptFinishedStatus.FINISHED_EARLY_FOR_RERUN &&
         this.sessionInfo.isSet &&
@@ -2121,12 +2198,13 @@ export class App extends PureComponent<Props, State> {
         // a NewSession message after the latest rerun request. This is done
         // to ignore finished messages from previous script runs, which would
         // cause issues with deleting cached messages that are needed for the
-        // current script run.
+        // current script run. Read the flag here, not in a setState callback:
+        // a later NewSession can set it before React commits.
         this.hasReceivedNewSession
       ) {
         this.connectionManager.incrementMessageCacheRunCount(
           this.sessionInfo.current.maxCachedMessageAge,
-          this.state.fragmentIdsThisRun
+          cleanupFragmentIds
         )
       }
     }
@@ -2225,16 +2303,28 @@ export class App extends PureComponent<Props, State> {
   }
 
   /**
-   * Update pendingElementsBuffer with the given Delta and set up a timer to
-   * update state.elements. This buffer allows us to process Deltas quickly
-   * without spamming React with too many of render() calls.
+   * Applies one delta to the element tree.
+   *
+   * Logs and drops a delta whose metadata has no usable delta path. A usable
+   * path has at least a root container and an index within it. React runs the
+   * setState updater after handleMessage's try/catch returns, so a throw from
+   * applyDelta there would make React unmount the app.
    */
   handleDeltaMsg = (
     deltaMsg: Delta,
-    metadataMsg: ForwardMsgMetadata,
+    metadataMsg: ForwardMsgMetadata | null | undefined,
     elementHash?: string
   ): void => {
-    // Use functional state update to ensure we have latest elements
+    if (!metadataMsg || metadataMsg.deltaPath.length < 2) {
+      LOG.error(
+        `Dropping a ${deltaMsg.type} delta with a missing or invalid delta path.`
+      )
+      return
+    }
+
+    // A delta belongs to the run of the most recent new_session before it.
+    // Reading scriptRunId from prevState (not this.state) keeps that true,
+    // because React applies queued updaters in order.
     this.setState(prevState => ({
       elements: prevState.elements.applyDelta(
         prevState.scriptRunId,
@@ -2437,7 +2527,10 @@ export class App extends PureComponent<Props, State> {
     if (pageScriptHash) {
       // The user specified exactly which page to run. We can simply use this
       // value in the BackMsg we send to the server.
-      if (pageScriptHash !== currentPageScriptHash && !preserveQueryParams) {
+      if (
+        pageScriptHash !== currentPageScriptHash &&
+        preserveQueryParams !== true
+      ) {
         // When switching pages, preserve only embed params and widget-bound params.
         // All other params (like ?foo=bar) should be cleared.
         const filteredParams = this.widgetMgr.filterParamsForPageChange(
@@ -2481,10 +2574,10 @@ export class App extends PureComponent<Props, State> {
       this.connectionManager?.getCachedMessageHashes() ?? []
 
     this.rerunEpoch += 1
-    if (isHistoryNavigation) {
+    if (isHistoryNavigation === true) {
       this.historyNavigationEpoch = this.rerunEpoch
     } else if (
-      isAutoRerun &&
+      isAutoRerun === true &&
       // Only re-stick while a history BackMsg is still awaiting NewSession
       // (backend pending coalesce). Do not re-stick after the history run's
       // NewSession (a later auto-rerun is a separate interrupt) or after a
@@ -2681,7 +2774,7 @@ export class App extends PureComponent<Props, State> {
     } catch {
       windowToPrint = window
     } finally {
-      if (!windowToPrint) windowToPrint = window
+      windowToPrint ??= window
       windowToPrint.print()
     }
   }
@@ -2842,9 +2935,11 @@ export class App extends PureComponent<Props, State> {
   private readonly hasAppDefinedMenuItems = (): boolean => {
     const { menuItems } = this.state
     return Boolean(
+      // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- blank about text still lets other menu items count
       menuItems?.aboutSectionMd ||
-      (menuItems?.getHelpUrl && !menuItems?.hideGetHelp) ||
-      (menuItems?.reportABugUrl && !menuItems?.hideReportABug)
+      // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- blank help url still lets the bug-report item count
+      (menuItems?.getHelpUrl && menuItems.hideGetHelp !== true) ||
+      (menuItems?.reportABugUrl && menuItems.hideReportABug !== true)
     )
   }
 

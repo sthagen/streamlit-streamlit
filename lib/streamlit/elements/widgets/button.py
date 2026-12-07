@@ -30,10 +30,17 @@ from typing import (
     cast,
     overload,
 )
+from urllib.parse import parse_qs
 
 from streamlit import runtime
+from streamlit.elements.lib import agent_spec
 from streamlit.elements.lib.form_utils import current_form_id, is_in_form
-from streamlit.elements.lib.layout_utils import Width, create_layout_config
+from streamlit.elements.lib.layout_utils import (
+    ButtonLikeSize,
+    Width,
+    create_layout_config,
+    get_button_like_size_proto,
+)
 from streamlit.elements.lib.policies import check_widget_policies
 from streamlit.elements.lib.shortcut_utils import normalize_shortcut
 from streamlit.elements.lib.utils import (
@@ -134,6 +141,31 @@ class ButtonSerde:
         return ui_value or False
 
 
+def _page_link_agent_props(proto: PageLinkProto) -> str | None:
+    """Describe a page link for the agent API.
+
+    Built from the proto because st.page_link resolves `page` through several
+    branches (an st.Page, a script path, an external URL) and only the proto
+    holds the outcome. `page` is reported as the public ``url_path`` a client
+    can navigate to; the internal script hash stays internal. `query_params`
+    has the shape a navigation request takes, so a client can follow the link
+    by sending both.
+    """
+    if not agent_spec.is_recording():
+        return None
+    return agent_spec.element(
+        "page_link",
+        label=proto.label or None,
+        # `""` is the default page, so it is kept.
+        page=proto.page,
+        query_params=parse_qs(proto.query_string, keep_blank_values=True) or None,
+        help=proto.help or None,
+        icon=proto.icon or None,
+        external=proto.external,
+        disabled=proto.disabled,
+    )
+
+
 class ButtonMixin:
     @gather_metrics("button")
     def button(
@@ -153,6 +185,7 @@ class ButtonMixin:
         width: Width = "content",
         shortcut: str | None = None,
         wrap: bool | None = None,
+        size: ButtonLikeSize | None = None,
     ) -> bool:
         r"""Display a button widget.
 
@@ -323,6 +356,23 @@ class ButtonMixin:
             ``help`` is set, hovering reveals the full label. Icons and
             keyboard shortcuts remain visible.
 
+        size : "xsmall", "small", "medium", "large", or None
+            The minimum height of the button. This can be one of the following:
+
+            - ``None`` (default): The button uses the standard height, which
+              looks the same as ``"large"``.
+            - ``"xsmall"``: 1.5rem.
+            - ``"small"``: 1.75rem.
+            - ``"medium"``: 2rem.
+            - ``"large"``: 2.5rem, matching text inputs and select boxes.
+
+            Each size also sets its own padding. The label font size doesn't
+            change, and a label that wraps onto several lines makes the button
+            taller. ``size`` doesn't change what ``width`` means, but with
+            ``width="content"`` smaller sizes make the button narrower. Use
+            ``"xsmall"`` and ``"small"`` for dense desktop toolbars, because
+            touch screens need larger targets.
+
         Returns
         -------
         bool
@@ -417,6 +467,7 @@ class ButtonMixin:
             width=width,
             shortcut=shortcut,
             wrap=wrap,
+            size=size,
         )
 
     @gather_metrics("download_button")
@@ -440,6 +491,7 @@ class ButtonMixin:
         width: Width = "content",
         shortcut: str | None = None,
         wrap: bool | None = None,
+        size: ButtonLikeSize | None = None,
     ) -> bool:
         r"""Display a download button widget.
 
@@ -670,6 +722,23 @@ class ButtonMixin:
             ``help`` is set, hovering reveals the full label. Icons and
             keyboard shortcuts remain visible.
 
+        size : "xsmall", "small", "medium", "large", or None
+            The minimum height of the button. This can be one of the following:
+
+            - ``None`` (default): The button uses the standard height, which
+              looks the same as ``"large"``.
+            - ``"xsmall"``: 1.5rem.
+            - ``"small"``: 1.75rem.
+            - ``"medium"``: 2rem.
+            - ``"large"``: 2.5rem, matching text inputs and select boxes.
+
+            Each size also sets its own padding. The label font size doesn't
+            change, and a label that wraps onto several lines makes the button
+            taller. ``size`` doesn't change what ``width`` means, but with
+            ``width="content"`` smaller sizes make the button narrower. Use
+            ``"xsmall"`` and ``"small"`` for dense desktop toolbars, because
+            touch screens need larger targets.
+
         Returns
         -------
         bool
@@ -836,6 +905,7 @@ class ButtonMixin:
             width=width,
             shortcut=shortcut,
             wrap=wrap,
+            size=size,
         )
 
     @overload
@@ -857,6 +927,7 @@ class ButtonMixin:
         width: Width = "content",
         shortcut: str | None = None,
         wrap: bool | None = None,
+        size: ButtonLikeSize | None = None,
     ) -> DeltaGenerator: ...
 
     @overload
@@ -878,6 +949,7 @@ class ButtonMixin:
         width: Width = "content",
         shortcut: str | None = None,
         wrap: bool | None = None,
+        size: ButtonLikeSize | None = None,
     ) -> bool: ...
 
     @overload
@@ -899,6 +971,7 @@ class ButtonMixin:
         width: Width = "content",
         shortcut: str | None = None,
         wrap: bool | None = None,
+        size: ButtonLikeSize | None = None,
     ) -> bool: ...
 
     @gather_metrics("link_button")
@@ -920,6 +993,7 @@ class ButtonMixin:
         width: Width = "content",
         shortcut: str | None = None,
         wrap: bool | None = None,
+        size: ButtonLikeSize | None = None,
     ) -> bool | DeltaGenerator:
         r"""Display a link button element.
 
@@ -1103,6 +1177,23 @@ class ButtonMixin:
             ``help`` is set, hovering reveals the full label. Icons and
             keyboard shortcuts remain visible.
 
+        size : "xsmall", "small", "medium", "large", or None
+            The minimum height of the button. This can be one of the following:
+
+            - ``None`` (default): The button uses the standard height, which
+              looks the same as ``"large"``.
+            - ``"xsmall"``: 1.5rem.
+            - ``"small"``: 1.75rem.
+            - ``"medium"``: 2rem.
+            - ``"large"``: 2.5rem, matching text inputs and select boxes.
+
+            Each size also sets its own padding. The label font size doesn't
+            change, and a label that wraps onto several lines makes the button
+            taller. ``size`` doesn't change what ``width`` means, but with
+            ``width="content"`` smaller sizes make the button narrower. Use
+            ``"xsmall"`` and ``"small"`` for dense desktop toolbars, because
+            touch screens need larger targets.
+
         Returns
         -------
         element or bool
@@ -1148,6 +1239,7 @@ class ButtonMixin:
             width=width,
             shortcut=shortcut,
             wrap=wrap,
+            size=size,
             ctx=ctx,
         )
 
@@ -1248,7 +1340,11 @@ class ButtonMixin:
 
         help : str or None
             A tooltip that gets displayed when the link is hovered over. If
-            this is ``None`` (default), no tooltip is displayed.
+            this is ``None`` (default), the tooltip is the ``help`` of the
+            linked page when ``page`` is a ``Page`` object or the path of a
+            page passed to ``st.navigation``. Otherwise, no tooltip is
+            displayed. Pass ``help=""`` to show no tooltip even when the page
+            has help.
 
             The tooltip can optionally contain GitHub-flavored Markdown,
             including the Markdown directives described in the ``body``
@@ -1388,9 +1484,11 @@ class ButtonMixin:
         width: Width = "content",
         shortcut: str | None = None,
         wrap: bool | None = None,
+        size: ButtonLikeSize | None = None,
     ) -> bool:
         key = to_key(key)
         label = "" if label is None else to_str(label)
+        size_proto = get_button_like_size_proto(size)
 
         on_click_callback = validate_on_change_mode(
             on_click,
@@ -1422,6 +1520,7 @@ class ButtonMixin:
             help=help,
             type=type,
             width=width,
+            size=size,
             icon_position=icon_position,
             shortcut=normalized_shortcut,
         )
@@ -1438,6 +1537,7 @@ class ButtonMixin:
         download_button_proto.type = type
         if wrap is not None:
             download_button_proto.wrap = wrap
+        download_button_proto.size = size_proto
         download_button_proto.disabled = disabled
         marshall_file(
             self.dg._get_delta_path_str(),
@@ -1482,8 +1582,30 @@ class ButtonMixin:
             save_for_app_testing(ctx, element_id, button_state.value)
 
         layout_config = create_layout_config(width=width, allow_content_width=True)
+        # An eager download is fully usable: its file is at `url`, and a click's
+        # effect on the server -- a rerun or the `on_click` callback -- is an
+        # ordinary trigger. A deferred one is a real button in the app, and
+        # this API has no URL to report until the browser generates the file.
+        is_deferred = download_button_proto.HasField("deferred_file_id")
         self.dg._enqueue(
-            "download_button", download_button_proto, layout_config=layout_config
+            "download_button",
+            download_button_proto,
+            layout_config=layout_config,
+            agent_props=agent_spec.element(
+                "download_button",
+                key=element_id,
+                action=None if is_deferred or on_click == "ignore" else "trigger",
+                support="action_unsupported" if is_deferred else None,
+                label=label,
+                help=download_button_proto.help or None,
+                icon=icon,
+                type=type,
+                disabled=disabled,
+                url=download_button_proto.url or None,
+                file_name=file_name,
+                mime=mime,
+                on_click="ignore" if on_click == "ignore" else "rerun",
+            ),
         )
         return button_state.value
 
@@ -1504,10 +1626,12 @@ class ButtonMixin:
         width: Width = "content",
         shortcut: str | None = None,
         wrap: bool | None = None,
+        size: ButtonLikeSize | None = None,
         ctx: ScriptRunContext | None = None,
     ) -> bool | DeltaGenerator:
         key = to_key(key)
         label = "" if label is None else to_str(label)
+        size_proto = get_button_like_size_proto(size)
         on_click_callback = validate_on_change_mode(
             on_click,
             supported_modes=("rerun", "ignore"),
@@ -1546,6 +1670,7 @@ class ButtonMixin:
                 help=help,
                 type=type,
                 width=width,
+                size=size,
                 icon_position=icon_position,
                 shortcut=normalized_shortcut,
             )
@@ -1557,6 +1682,7 @@ class ButtonMixin:
         link_button_proto.ignore_rerun = ignore_rerun
         if wrap is not None:
             link_button_proto.wrap = wrap
+        link_button_proto.size = size_proto
 
         if help is not None:
             link_button_proto.help = to_help_str(help)
@@ -1585,7 +1711,24 @@ class ButtonMixin:
 
         layout_config = create_layout_config(width=width, allow_content_width=True)
         link_button_dg = self.dg._enqueue(
-            "link_button", link_button_proto, layout_config=layout_config
+            "link_button",
+            link_button_proto,
+            layout_config=layout_config,
+            agent_props=agent_spec.element(
+                "link_button",
+                # With `on_click`, a click also reaches the server, as a rerun
+                # or the callback, and a client can fire that without opening
+                # the URL.
+                key=link_button_proto.id or key,
+                action="trigger" if is_rerun_mode else None,
+                label=label,
+                url=url,
+                help=link_button_proto.help or None,
+                icon=icon,
+                type=type,
+                disabled=disabled,
+                on_click="rerun" if is_rerun_mode else "ignore",
+            ),
         )
 
         if button_state is not None:
@@ -1616,7 +1759,10 @@ class ButtonMixin:
         ctx = get_script_run_ctx()
         if not ctx:
             return self.dg._enqueue(
-                "page_link", page_link_proto, layout_config=layout_config
+                "page_link",
+                page_link_proto,
+                layout_config=layout_config,
+                agent_props=_page_link_agent_props(page_link_proto),
             )
 
         page_link_proto.disabled = disabled
@@ -1637,12 +1783,18 @@ class ButtonMixin:
                 page_link_proto.icon = page.icon
                 # Here the Page's icon is already validated
                 # (using validate_icon_or_emoji) during its initialization
+            if help is None:
+                # st.Page already dedented its help.
+                page_link_proto.help = page.help
 
             if page.is_external:
                 page_link_proto.page = page.external_url or ""
                 page_link_proto.external = True
                 return self.dg._enqueue(
-                    "page_link", page_link_proto, layout_config=layout_config
+                    "page_link",
+                    page_link_proto,
+                    layout_config=layout_config,
+                    agent_props=_page_link_agent_props(page_link_proto),
                 )
 
             _validate_registered_page(page)
@@ -1663,7 +1815,10 @@ class ButtonMixin:
                 page_link_proto.page = page
                 page_link_proto.external = True
                 return self.dg._enqueue(
-                    "page_link", page_link_proto, layout_config=layout_config
+                    "page_link",
+                    page_link_proto,
+                    layout_config=layout_config,
+                    agent_props=_page_link_agent_props(page_link_proto),
                 )
 
             _raise_if_unsafe_page_path(page)
@@ -1686,8 +1841,12 @@ class ButtonMixin:
                 # registers pages.
                 url_pathname = page_data.get("url_pathname")
                 if requested_page == full_path:
+                    # Label and help come from the same (first registered) page
+                    # when several pages share this script.
                     if label is None:
                         page_link_proto.label = page_name
+                    if help is None:
+                        page_link_proto.help = page_data.get("help", "")
                     page_link_proto.page_script_hash = page_data["page_script_hash"]
                     # Click navigation uses page_script_hash. Do not fall back
                     # to page_name (a display title) as the href.
@@ -1702,7 +1861,10 @@ class ButtonMixin:
                 )
 
         return self.dg._enqueue(
-            "page_link", page_link_proto, layout_config=layout_config
+            "page_link",
+            page_link_proto,
+            layout_config=layout_config,
+            agent_props=_page_link_agent_props(page_link_proto),
         )
 
     def _button(
@@ -1723,9 +1885,11 @@ class ButtonMixin:
         width: Width = "content",
         shortcut: str | None = None,
         wrap: bool | None = None,
+        size: ButtonLikeSize | None = None,
     ) -> bool:
         key = to_key(key)
         label = "" if label is None else to_str(label)
+        size_proto = get_button_like_size_proto(size)
         on_click = validate_on_change_mode(
             on_click,
             supported_modes=(),
@@ -1758,6 +1922,7 @@ class ButtonMixin:
             is_form_submitter=is_form_submitter,
             type=type,
             width=width,
+            size=size,
             icon_position=icon_position,
             shortcut=normalized_shortcut,
         )
@@ -1789,6 +1954,7 @@ class ButtonMixin:
         button_proto.disabled = disabled
         if wrap is not None:
             button_proto.wrap = wrap
+        button_proto.size = size_proto
 
         if help is not None:
             button_proto.help = to_help_str(help)
@@ -1818,7 +1984,22 @@ class ButtonMixin:
             save_for_app_testing(ctx, element_id, button_state.value)
 
         layout_config = create_layout_config(width=width, allow_content_width=True)
-        self.dg._enqueue("button", button_proto, layout_config=layout_config)
+        self.dg._enqueue(
+            "button",
+            button_proto,
+            layout_config=layout_config,
+            agent_props=agent_spec.element(
+                # st.button and st.form_submit_button share this proto.
+                "form_submit_button" if is_form_submitter else "button",
+                key=element_id,
+                action="trigger",
+                label=label,
+                help=button_proto.help or None,
+                icon=icon,
+                type=type,
+                disabled=disabled,
+            ),
+        )
 
         return button_state.value
 

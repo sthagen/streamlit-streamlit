@@ -25,6 +25,7 @@ from timeit import default_timer as timer
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from streamlit import config, runtime, util
+from streamlit.connections import query_telemetry
 from streamlit.errors import FragmentStorageKeyError
 from streamlit.logger import get_logger
 from streamlit.proto.ClientState_pb2 import ClientState
@@ -32,6 +33,7 @@ from streamlit.proto.ForwardMsg_pb2 import ForwardMsg
 from streamlit.runtime.metrics_util import (
     create_page_profile_message,
     format_uncaught_exception,
+    read_cpu_clocks,
     to_microseconds,
 )
 from streamlit.runtime.pages_manager import PagesManager
@@ -43,6 +45,7 @@ from streamlit.runtime.scriptrunner_utils.exceptions import (
     RerunException,
     StopException,
 )
+from streamlit.runtime.scriptrunner_utils.run_descriptor import RunDescriptor
 from streamlit.runtime.scriptrunner_utils.script_requests import (
     RerunData,
     ScriptRequests,
@@ -273,9 +276,15 @@ class ScriptRunner:
         # receiver(sender, event=..., **payload); events not listed below carry
         # no payload:
         # - ENQUEUE_FORWARD_MSG: forward_msg
-        # - SCRIPT_STOPPED_WITH_COMPILE_ERROR: exception
+        # - SCRIPT_STARTED: page_script_hash, fragment_ids_this_run, pages,
+        #   run_descriptor
+        # - SCRIPT_STOPPED_WITH_COMPILE_ERROR: exception, run_descriptor
+        # - SCRIPT_STOPPED_WITH_SUCCESS: run_descriptor
+        # - FRAGMENT_STOPPED_WITH_SUCCESS: run_descriptor
+        # - SCRIPT_STOPPED_FOR_RERUN: run_descriptor
         # - SHUTDOWN: client_state (None if setup failed before context creation)
-        # - SCRIPT_STARTED: page_script_hash, fragment_ids_this_run, pages
+        # Each run creates one RunDescriptor and sends the same one on its start
+        # and finish events, so AppSession can tag both messages with that run.
         self.on_event = Signal()
 
         # Set to true while we're executing. Used by
@@ -654,6 +663,15 @@ class ScriptRunner:
             )
 
             ctx = self._get_script_run_ctx()
+            # Read at run start, so a slow first run still reports the uptime
+            # it started with.
+            server_uptime_seconds = (
+                runtime.get_instance().uptime_seconds
+                if ctx.gather_usage_stats
+                else None
+            )
+            if ctx.gather_usage_stats:
+                query_telemetry.install_hooks_for_run()
             # Clear widget state on page change. This normally happens implicitly
             # in the script run cleanup steps, but doing it explicitly ensures
             # it happens even if a script run was interrupted.
@@ -689,6 +707,12 @@ class ScriptRunner:
                     # This prevents stale params from previous pages from seeding
                     # widgets on the new page if keys collide.
                     qp.set_initial_query_params_from_current()
+                    if rerun_data.widget_states is None:
+                        # st.switch_page sends no widget states. Treat main-script
+                        # query-param bindings as still active so the cleanup
+                        # keeps their URL params. Page-local bindings stay stale
+                        # and are removed.
+                        widget_ids = qp.widget_ids_bound_in(main_script_hash)
 
                 # Now safe to do normal cleanup - filtering already done
                 self._session_state.on_script_finished(widget_ids)
@@ -711,12 +735,16 @@ class ScriptRunner:
             with self._join_wake_lock:
                 self._join_wake_coordinator = ctx.parallel_coordinator
 
+            run_descriptor = RunDescriptor.create(fragment_ids_this_run)
+            # AppSession._clear_queue and LocalScriptRunner take the fragment
+            # list directly, so it's sent next to the descriptor.
             self.on_event.send(
                 self,
                 event=ScriptRunnerEvent.SCRIPT_STARTED,
                 page_script_hash=page_script_hash,
                 fragment_ids_this_run=fragment_ids_this_run,
                 pages=self._pages_manager.get_pages(),
+                run_descriptor=run_descriptor,
             )
 
             # Compile the script. Any errors thrown here will be surfaced
@@ -752,6 +780,7 @@ class ScriptRunner:
                     self,
                     event=ScriptRunnerEvent.SCRIPT_STOPPED_WITH_COMPILE_ERROR,
                     exception=ex,
+                    run_descriptor=run_descriptor,
                 )
                 return
 
@@ -922,14 +951,16 @@ class ScriptRunner:
                                 _mpa_v1(self._main_script_path)
                             else:
                                 exec(code, module.__dict__)  # noqa: S102
-                            coordinator.join()
+                            with _recording_parallel_fragment_wait(ctx):
+                                coordinator.join()
                         except BaseException:
                             # Always drain so in-flight worker fragments
                             # don't outlive the script run, regardless of
                             # whether the escape was a script-control
                             # exception, an uncaught user error, or an
                             # interrupt.
-                            coordinator.drain()
+                            with _recording_parallel_fragment_wait(ctx):
+                                coordinator.drain()
                             raise
                         self._fragment_storage.clear(
                             new_fragment_ids=ctx.shared.new_fragment_ids.snapshot()
@@ -940,6 +971,7 @@ class ScriptRunner:
                     self._maybe_handle_execution_control_request()
 
             prep_time = timer() - start_time
+            cpu_start = read_cpu_clocks() if ctx.gather_usage_stats else None
             (
                 _,
                 run_without_errors,
@@ -961,24 +993,34 @@ class ScriptRunner:
 
             if ctx.gather_usage_stats:
                 try:
+                    exec_time = to_microseconds(timer() - start_time)
+                    # Read with exec_time, so building the profile stays out of
+                    # the CPU times.
+                    cpu_end = read_cpu_clocks() if cpu_start is not None else None
                     # Create and send page profile information
                     ctx.enqueue(
                         create_page_profile_message(
                             commands=ctx.shared.tracked_commands,
-                            exec_time=to_microseconds(timer() - start_time),
+                            exec_time=exec_time,
                             prep_time=to_microseconds(prep_time),
                             uncaught_exception=(
                                 format_uncaught_exception(uncaught_exception)
                                 if uncaught_exception
                                 else None
                             ),
+                            server_uptime_seconds=server_uptime_seconds,
+                            run_start=start_time,
+                            cpu_start=cpu_start,
+                            cpu_end=cpu_end,
                         )
                     )
                 except Exception as ex:
                     # Always capture all exceptions since we want to make sure that
                     # the telemetry never causes any issues.
                     _LOGGER.debug("Failed to create page profile", exc_info=ex)
-            self._on_script_finished(ctx, finished_event, premature_stop)
+            self._on_script_finished(
+                ctx, finished_event, premature_stop, run_descriptor
+            )
 
             # # Use _log_if_error() to make sure we never ever ever stop running the
             # # script without meaning to.
@@ -990,7 +1032,11 @@ class ScriptRunner:
                 break
 
     def _on_script_finished(
-        self, ctx: ScriptRunContext, event: ScriptRunnerEvent, premature_stop: bool
+        self,
+        ctx: ScriptRunContext,
+        event: ScriptRunnerEvent,
+        premature_stop: bool,
+        run_descriptor: RunDescriptor,
     ) -> None:
         """Called when our script finishes executing, even if it finished
         early with an exception. We perform post-run cleanup here.
@@ -1013,7 +1059,7 @@ class ScriptRunner:
 
         # Signal that the script has finished. (We use SCRIPT_STOPPED_WITH_SUCCESS
         # even if we were stopped with an exception.)
-        self.on_event.send(self, event=event)
+        self.on_event.send(self, event=event, run_descriptor=run_descriptor)
 
         # Skip orphan cleanup when:
         # - The body never ran: this run already cleared session refs and
@@ -1059,6 +1105,27 @@ def _clean_problem_modules() -> None:
         except Exception:  # noqa: S110
             # We don't want to crash the app if we can't close matplotlib
             pass
+
+
+@contextmanager
+def _recording_parallel_fragment_wait(
+    ctx: ScriptRunContext,
+) -> Generator[None, None, None]:
+    """Add the block's duration to ``parallel_fragment_usage.wait_time``.
+
+    The block is where the script thread waits for parallel fragments to finish.
+    """
+    start = timer()
+    try:
+        yield
+    finally:
+        if ctx.gather_usage_stats:
+            try:
+                ctx.shared.parallel_fragments.add_wait_time(timer() - start)
+            except Exception as ex:
+                # The block can be re-raising a script-control exception or the
+                # script's error, which telemetry must never replace.
+                _LOGGER.debug("Failed to record parallel fragment wait", exc_info=ex)
 
 
 # The reason this is not a decorator is because we want to make it clear at the

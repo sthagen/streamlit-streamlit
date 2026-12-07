@@ -41,12 +41,26 @@ default-groups = ["dev"]
 # Check their compatibility before raising it.
 required-version = ">=0.11.8"
 # Resolve the development lock only for supported Python and runtime environments.
-environments = ["python_version < '3.15' and sys_platform != 'emscripten'"]
+# The bound is exclusive: keep it one minor version above the newest supported Python.
+environments = ["python_version < '3.16' and sys_platform != 'emscripten'"]
 # Exclude packages published in the last 24 hours to lower risk from supply chain attacks
 exclude-newer = "24 hours"
 # Pandas 3.x is the current major on every supported Python. Keep the dev lock
 # there; the published package still allows older pandas releases.
-override-dependencies = ["pandas>=3.0.0,<4"]
+override-dependencies = [
+  "pandas>=3.0.0,<4",
+  # A marker on an override replaces every PyArrow requirement, so both sides
+  # are listed. Below 3.15, keep <24 so the dev lock stays on 23.0.1.
+  # snowflake-connector-python 4.8.0's pandas extra requires PyArrow <24 on
+  # Python >=3.14. The <3.15 override also covers 3.11-3.13, where that extra
+  # does not cap PyArrow. Drop the <24 side once that extra allows PyArrow >=24.
+  # On 3.15, require >=26. Earlier releases have no CPython 3.15 wheels, and
+  # the pandas extra would otherwise lock 23.0.1. E2E runs on 3.15, so
+  # regenerate st.table snapshots on this interpreter: PyArrow 26 prints
+  # list-of-dict keys in insertion order, and Python <3.15 (PyArrow 23) does not.
+  "pyarrow>=12.0.0,!=25.0.0,<24; python_version < '3.15'",
+  "pyarrow>=26,<27; python_version >= '3.15'",
+]
 
 [tool.uv.sources]
 streamlit = { path = "lib", editable = true }
@@ -85,15 +99,21 @@ dev = [
   { include-group = "test" },
   "pre-commit",
   # We fix ty to a version since its still in beta and likely breaks our CI on updates:
-  "ty==0.0.84",
+  "ty==0.0.114",
   # We fix ruff to a version to be in sync with the pre-commit hook:
-  "ruff==0.16.10",
+  "ruff==0.17.5",
   # We fix mypy to a version to avoid breaking our CI on updates,
   # and have dependabot handle the updates instead.
-  "mypy==2.4.0",
-  # NumPy 2.5 stubs use Python 3.12 syntax that mypy cannot parse while
-  # Streamlit type-checks as Python 3.11, the oldest supported version.
-  "numpy<2.5",
+  "mypy==2.4.1",
+  # Pin NumPy by Python version:
+  # - Below 3.15, stay under 2.5. NumPy 2.5 stubs use Python 3.12 syntax that
+  #   mypy cannot parse while Streamlit type-checks as 3.11, the oldest
+  #   supported version. The 3.15 CI leg skips make python-types for that reason.
+  # - On 3.15 and newer, require at least 2.5. Earlier releases declare 3.15
+  #   support and publish a source distribution, but no CPython 3.15 wheel, so
+  #   uv would lock 2.4.6.
+  "numpy<2.5; python_version < '3.15'",
+  "numpy>=2.5,<3; python_version >= '3.15'",
   "mypy-protobuf",
   "semver",
   "setuptools",
@@ -113,7 +133,8 @@ dev = [
 # Test dependencies
 test = [
   # Testing infrastructure dependencies:
-  # pytest >= 9.1.0 is causing issues and is not yet supported.
+  # pytest >= 9.1.0 is causing issues and is not yet supported. The same cap
+  # is repeated in .github/workflows/meta-skill-discovery.yml.
   "pytest<9.1.0",
   "pytest-cov",
   "hypothesis",
@@ -125,7 +146,7 @@ test = [
   #   - auth -> Authlib, httpx
   #   - charts -> matplotlib, graphviz, plotly, orjson
   #   - pdf -> streamlit-pdf
-  #   - performance -> orjson, uvloop
+  #   - performance -> httptools, orjson, uvloop
   "streamlit[auth,charts,pdf,performance]",
   # Test-only packages not provided by any extra:
   "seaborn",
@@ -142,7 +163,7 @@ test = [
   "httpx2",
   # Playwright and E2E test dependencies:
   # We pin playwright to an exact version to avoid new browser versions breaking our CI.
-  "playwright==1.63.0",
+  "playwright==1.64.1",
   "pytest-playwright",
   "pixelmatch",
   "pytest-xdist",
@@ -180,6 +201,9 @@ integration = [
   "pydantic",
   # Used by type_util tests:
   "sympy",
+  # Used by the agent API's MCP endpoint conformance test, against the
+  # official MCP client:
+  "mcp",
 ]
 
 # =============================================================================
@@ -302,6 +326,10 @@ ignore = [
   # New code-less preview rule in ruff 0.16.5 (pedantic category). Autouse
   # fixtures are intentional in our pytest and e2e test setup.
   "pytest-fixture-autouse",
+  # New code-less preview rule in ruff 0.17.3. Tests patch the shared `time`
+  # clock on purpose. Some consumers import `time` inside the function, so
+  # there is no module binding a private clock can replace.
+  "shared-clock-mock",
 ]
 extend-safe-fixes = ["TC002", "TC003"]
 
@@ -461,8 +489,6 @@ module = [
   "authlib.*",
   "uvloop.*",
   "polars.*",
-  # yfinance is a template-only dependency (used by dashboard-stock-peers) and has no stubs.
-  "yfinance.*",
   # SQLAlchemy is optional and its stubs are only installed with integration extras
   "sqlalchemy.*",
 ]
@@ -502,7 +528,7 @@ exclude = [
 replace-imports-with-any = ["altair.**"]
 
 [tool.ty.rules]
-unresolved-import = "ignore"
+import-not-found = "ignore"
 possibly-unresolved-reference = "error"
 unused-ignore-comment = "ignore"
 unused-type-ignore-comment = "ignore"

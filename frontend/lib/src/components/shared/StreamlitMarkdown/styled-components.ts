@@ -42,9 +42,11 @@ interface StyledStreamlitMarkdownProps {
   boldLabel?: boolean
   isToast?: boolean
   truncate?: boolean
+  isDivider?: boolean
+  dividerGap?: string
 }
 
-function convertRemToEm(s: string): string {
+export function convertRemToEm(s: string): string {
   return s.replace(/rem$/, "em")
 }
 
@@ -199,13 +201,15 @@ export const StyledStreamlitMarkdown =
       theme,
       isCaption,
       isInDialog,
-      isLabel,
+      isLabel = false,
       isInHorizontalLayout = false,
-      inheritFont,
-      inheritLineHeight,
-      boldLabel,
-      isToast,
-      truncate,
+      inheritFont = false,
+      inheritLineHeight = false,
+      boldLabel = false,
+      isToast = false,
+      truncate = false,
+      isDivider = false,
+      dividerGap,
     }) => {
       // All widget labels (isLabel=true) use the smaller font size (fontSizes.sm = 14px).
       // Normal markdown text (isLabel=false) stays at fontSizes.md (16px).
@@ -213,9 +217,7 @@ export const StyledStreamlitMarkdown =
       // Some label contexts (e.g. alert titles, dialog titles, slider labels, metric values)
       // opt out of this sizing via inheritFont=true, which makes the font-size, font-family,
       // and font-weight inherit from their parent container instead.
-      // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- || combines the flags; a false flag still lets a later true flag win
       const useSmallerFontSize = isLabel || isToast || isCaption
-      // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- || combines the flags; a false flag still lets a later true flag win
       const shouldInheritLineHeight = inheritFont || inheritLineHeight
 
       return {
@@ -226,8 +228,14 @@ export const StyledStreamlitMarkdown =
             ? theme.fontSizes.sm
             : theme.fontSizes.md,
         fontWeight: inheritFont ? "inherit" : undefined,
-        marginBottom:
-          isLabel || isInHorizontalLayout ? "" : `-${theme.spacing.lg}`,
+        // Body markdown cancels its trailing paragraph margin with a negative
+        // bottom margin. A standalone divider has no paragraph, so it uses
+        // zero to keep the space above and below the rule equal.
+        marginBottom: isDivider
+          ? theme.spacing.none
+          : isLabel || isInHorizontalLayout
+            ? ""
+            : `-${theme.spacing.lg}`,
         opacity: isCaption ? theme.opacities.secondary : undefined,
         color: "inherit",
         // Always respect the width of the parent container:
@@ -369,9 +377,9 @@ export const StyledStreamlitMarkdown =
           fontWeight: theme.fontWeights.codeBold,
         },
 
-        // Handles the horizontal divider:
+        // st.divider(gap=) sets dividerGap; every other rule uses 2em.
         hr: {
-          margin: "2em 0",
+          margin: `${dividerGap ?? "2em"} 0`,
           padding: 0,
           // Reset Firefox's gray color:
           color: "inherit",
@@ -529,7 +537,7 @@ export const StyledLinkIcon = styled.a(({ theme }) => ({
 
 export const StyledHeadingWithActionElements = styled.div<{
   $truncate?: boolean
-}>(({ theme, $truncate }) => ({
+}>(({ theme, $truncate = false }) => ({
   "h1, h2, h3, h4, h5, h6, span": {
     scrollMarginTop: theme.sizes.headerHeight,
   },
@@ -564,7 +572,7 @@ export const StyledHeadingWithActionElements = styled.div<{
 }))
 
 export const StyledHeadingText = styled.span<{ $truncate?: boolean }>(
-  ({ $truncate }) => ({
+  ({ $truncate = false }) => ({
     ...($truncate && {
       overflow: "hidden",
       textOverflow: "ellipsis",

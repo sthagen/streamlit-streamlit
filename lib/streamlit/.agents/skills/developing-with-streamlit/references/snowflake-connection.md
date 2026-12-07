@@ -23,6 +23,12 @@ st.dataframe(df)
 - Handles reconnection
 - Works with st.secrets
 
+In Snowpark Container Services with no `[connections.snowflake]` secrets and no Snowflake
+connector configuration (`connections.toml`, `config.toml`, or `SNOWFLAKE_CONNECTIONS`),
+`st.connection("snowflake")` connects as the service using `SNOWFLAKE_ACCOUNT`,
+`SNOWFLAKE_HOST`, and the service token. Use `"snowflake-callers-rights"` to query as the
+viewer.
+
 ## Caller's rights connection (Streamlit in Snowflake only)
 
 > **Prerequisite:** This feature requires running your app inside Snowflake (Streamlit in Snowflake). It is not available for OSS Streamlit deployments.
@@ -53,6 +59,16 @@ df = conn.query("SELECT * FROM metrics", ttl=timedelta(minutes=10))
 # Cache for 1 hour
 df = conn.query("SELECT * FROM reference_data", ttl=3600)
 ```
+
+`st.connection` itself also takes `ttl`, which caches the connection object.
+Omitting `ttl` picks up the server's `runner.connectionDefaultTTL` (itself
+`None`/no-expiry by default). Passing `ttl` explicitly -- including
+`ttl=None` -- always keeps that call's own value and ignores the server
+default. The server default applies to every connection type, including
+`snowflake-callers-rights` and the `snowflake` connection in Streamlit in
+Snowflake: expiry closes the connection and the next `st.connection` call
+opens a new one. Set the server default via `.streamlit/config.toml` or
+`STREAMLIT_RUNNER_CONNECTION_DEFAULT_TTL`.
 
 ## Configure with st.secrets
 
@@ -188,7 +204,7 @@ if prompt := st.chat_input("Ask anything"):
     with st.chat_message("assistant"):
         response = st.write_stream(
             complete(
-                "claude-3-5-sonnet",
+                "claude-sonnet-5-5",
                 prompt,
                 session=st.connection("snowflake").session(),
                 stream=True,

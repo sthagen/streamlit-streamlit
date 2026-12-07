@@ -22,9 +22,9 @@ import pytest
 
 from streamlit.runtime import Runtime
 from streamlit.runtime.pages_manager import PagesManager
-from streamlit.runtime.scriptrunner import ScriptRunnerEvent
+from streamlit.runtime.scriptrunner import RunDescriptor, ScriptRunnerEvent
 from streamlit.runtime.state.common import TESTING_KEY
-from streamlit.testing.v1 import AppTest, local_script_runner
+from streamlit.testing.v1 import AppTest, AppTestError, local_script_runner
 from streamlit.testing.v1.local_script_runner import LocalScriptRunner
 from streamlit.util import calc_hash
 
@@ -136,6 +136,7 @@ def test_local_script_runner_skips_orphan_cleanup_when_runtime_missing() -> None
                 ctx,
                 ScriptRunnerEvent.SCRIPT_STOPPED_WITH_SUCCESS,
                 premature_stop=False,
+                run_descriptor=RunDescriptor.create(),
             )
         mock_get_instance.assert_not_called()
     finally:
@@ -251,6 +252,226 @@ def test_secrets():
     assert at.secrets["foo"] == "bar"
 
 
+def test_user_and_context_defaults() -> None:
+    """Without seeding, st.user has the default test email and st.context is unset."""
+
+    def script() -> None:
+        import streamlit as st
+
+        st.text(repr(st.user.to_dict()))
+        st.text(type(st.user.to_dict()).__name__)
+        st.text(repr(st.context.timezone))
+        st.text(repr(st.context.url))
+        st.text(repr(st.context.theme.type))
+
+    at = AppTest.from_function(script).run()
+    assert at.user == {"email": "test@example.com"}
+    assert at.context == {}
+    assert [t.value for t in at.text] == [
+        "{'email': 'test@example.com'}",
+        "dict",
+        "None",
+        "None",
+        "None",
+    ]
+
+
+def test_seeded_user() -> None:
+    """st.user reflects ``AppTest.user``, including edits made to it between runs."""
+
+    def script() -> None:
+        import streamlit as st
+
+        if st.user.is_logged_in:
+            st.text(f"Hello, {st.user.name} <{st.user.email}>")
+            st.text(st.user.tokens["id"])
+
+    at = AppTest.from_function(script)
+    at.user = {
+        "is_logged_in": True,
+        "name": "Ada",
+        "email": "ada@example.com",
+        "tokens": {"id": "id-token"},
+    }
+    at.run()
+    assert not at.exception
+    assert [t.value for t in at.text] == ["Hello, Ada <ada@example.com>", "id-token"]
+
+    at.user["name"] = "Grace"
+    at.run()
+    assert at.text[0].value == "Hello, Grace <ada@example.com>"
+
+
+def test_logout_leaves_seeded_user_logged_out() -> None:
+    """After st.logout(), later runs read st.user as logged out."""
+
+    def script() -> None:
+        import streamlit as st
+
+        if st.user.is_logged_in:
+            st.text(f"Hello, {st.user.email}")
+            if st.button("Log out"):
+                st.logout()
+        else:
+            st.text("Logged out")
+
+    seeded = {"is_logged_in": True, "email": "ada@example.com"}
+    at = AppTest.from_function(script)
+    at.user = seeded
+    at.run()
+    at.button[0].click().run()
+    assert at.user == {"is_logged_in": False}
+    assert seeded == {"is_logged_in": True, "email": "ada@example.com"}
+
+    at.run()
+    assert not at.exception
+    assert [t.value for t in at.text] == ["Logged out"]
+
+
+def test_logout_then_rerun_takes_logged_out_branch() -> None:
+    """The run that calls st.logout() reads st.user as logged out, including after st.rerun()."""
+
+    def script() -> None:
+        import streamlit as st
+
+        if st.user.is_logged_in:
+            st.text(f"Hello, {st.user.email}")
+            if st.button("Log out"):
+                st.logout()
+                st.rerun()
+        else:
+            st.text("Logged out")
+
+    at = AppTest.from_function(script)
+    at.user = {"is_logged_in": True, "email": "ada@example.com"}
+    at.run()
+    at.button[0].click().run()
+    assert not at.exception
+    assert [t.value for t in at.text] == ["Logged out"]
+    assert at.user == {"is_logged_in": False}
+    assert type(at.user) is dict
+
+
+def test_logout_with_default_user_leaves_user_empty() -> None:
+    """st.logout() without a seeded ``is_logged_in`` leaves ``AppTest.user`` empty."""
+    at = AppTest.from_string("import streamlit as st\nst.logout()").run()
+    assert at.user == {}
+
+
+@pytest.mark.parametrize("attribute", ["user", "context"])
+@pytest.mark.parametrize(
+    ("value", "type_name"),
+    [
+        pytest.param(None, "NoneType", id="none"),
+        pytest.param([("timezone", "UTC")], "list", id="list"),
+    ],
+)
+def test_non_dict_seed_raises(attribute: str, value: object, type_name: str) -> None:
+    """A non-dict ``AppTest.user`` or ``AppTest.context`` raises AppTestError before the script runs."""
+    at = AppTest.from_string("import streamlit as st\nst.text('ran')")
+    setattr(at, attribute, value)
+    with pytest.raises(
+        AppTestError, match=rf"AppTest.{attribute} must be a dict, not {type_name}"
+    ):
+        at.run()
+    assert len(at.text) == 0
+    assert Runtime._instance is None
+
+
+def test_seeded_context_survives_internal_rerun() -> None:
+    """The script reads ``AppTest.context`` from st.context, even after st.rerun()."""
+
+    def script() -> None:
+        import streamlit as st
+
+        if "reran" not in st.session_state:
+            st.session_state.reran = True
+            st.rerun()
+        st.text(repr(st.context.timezone))
+        st.text(repr(st.context.timezone_offset))
+        st.text(repr(st.context.locale))
+        st.text(repr(st.context.url))
+        st.text(repr(st.context.is_embedded))
+        st.text(repr(st.context.theme.type))
+
+    at = AppTest.from_function(script)
+    at.context = {
+        "timezone": "Europe/Berlin",
+        "timezone_offset": -60,
+        "locale": "de-DE",
+        "url": "https://example.com/app",
+        "is_embedded": True,
+        "theme": "dark",
+    }
+    at.run()
+    assert not at.exception
+    assert [t.value for t in at.text] == [
+        "'Europe/Berlin'",
+        "-60",
+        "'de-DE'",
+        "'https://example.com/app'",
+        "True",
+        "'dark'",
+    ]
+
+
+def test_seeded_context_none_unsets_and_falsy_values_stay_set() -> None:
+    """``None`` leaves an ``AppTest.context`` field unset; ``0`` and ``False`` stay set."""
+
+    def script() -> None:
+        import streamlit as st
+
+        st.text(repr(st.context.timezone))
+        st.text(repr(st.context.timezone_offset))
+        st.text(repr(st.context.is_embedded))
+
+    at = AppTest.from_function(script)
+    at.context = {"timezone": None, "timezone_offset": 0, "is_embedded": False}
+    at.run()
+    assert [t.value for t in at.text] == ["None", "0", "False"]
+
+
+@pytest.mark.parametrize(
+    ("context", "match"),
+    [
+        pytest.param(
+            {"headers": {"X-Test": "1"}},
+            r"AppTest.context does not support 'headers'.*Supported keys: "
+            r"'is_embedded', 'locale', 'theme', 'timezone', 'timezone_offset', 'url'",
+            id="unknown_key",
+        ),
+        pytest.param(
+            {"timezone_offset": "-60"},
+            r"AppTest.context\['timezone_offset'\] must be int, not str",
+            id="wrong_type",
+        ),
+        pytest.param(
+            {"timezone_offset": True},
+            r"AppTest.context\['timezone_offset'\] must be int, not bool",
+            id="bool_for_int",
+        ),
+        pytest.param(
+            {"timezone_offset": 2**31},
+            r"AppTest.context\['timezone_offset'\] has an invalid value 2147483648",
+            id="int32_overflow",
+        ),
+        pytest.param(
+            {"theme": "Dark"},
+            r"AppTest.context\['theme'\] must be 'light' or 'dark', not 'Dark'",
+            id="unknown_theme",
+        ),
+    ],
+)
+def test_invalid_context_raises(context: dict[str, object], match: str) -> None:
+    """Invalid ``AppTest.context`` entries raise AppTestError before the script runs."""
+    at = AppTest.from_string("import streamlit as st\nst.text('ran')")
+    at.context = context
+    with pytest.raises(AppTestError, match=match):
+        at.run()
+    assert len(at.text) == 0
+    assert Runtime._instance is None
+
+
 def test_7636_regression():
     def repro():
         import streamlit as st
@@ -335,7 +556,10 @@ def test_out_of_order_blocks() -> None:
 
     assert at.markdown.len == 2
     assert at.info[0].value == "Hi!"
-    assert at.markdown.values == ["FooBar", "BarFoo"]
+    # The callback writes to the container from the previous run, past the
+    # position of "BarFoo", so its output follows what the script body
+    # writes.
+    assert at.markdown.values == ["BarFoo", "FooBar"]
 
 
 def test_from_function_kwargs():
@@ -1079,6 +1303,394 @@ def test_keyed_fragment_rerun_button_before_fragment() -> None:
     at.button[0].click().run()
     assert not at.exception, at.exception
     assert at.text[0].value == "fragment ran 2 time(s)"
+
+
+def _review_dialog_script() -> None:
+    import streamlit as st
+
+    st.session_state.setdefault("decision", None)
+    st.session_state.setdefault("main_runs", 0)
+    st.session_state.main_runs += 1
+
+    @st.dialog("Review")
+    def review() -> None:
+        with st.form("review_form"):
+            note = st.text_input("Note", key="note")
+            approve = st.form_submit_button("Approve", key="approve")
+            reject = st.form_submit_button("Reject", key="reject")
+        if approve or reject:
+            st.session_state.decision = ("approve" if approve else "reject", note)
+            st.rerun()
+        if st.button("Ping", key="ping"):
+            st.text("pong")
+
+    st.title("Main")
+    if st.button("Open", key="open"):
+        review()
+    st.text_input("Outside", key="outside")
+    st.text(f"decision={st.session_state.decision}")
+
+
+def test_dialog_form_submit_reruns_dialog_as_fragment() -> None:
+    """Submitting a form in a dialog reruns the dialog, not the closed opener."""
+    at = AppTest.from_function(_review_dialog_script).run()
+    at.button(key="open").click().run()
+
+    at.text_input(key="note").input("lgtm")
+    at.button(key="approve").click().run()
+
+    assert not at.exception
+    assert at.session_state.decision == ("approve", "lgtm")
+    # Open run, then the full rerun that st.rerun() requests. The dialog run
+    # itself doesn't rerun the main script.
+    assert at.session_state.main_runs == 3
+    assert at.text[0].value == "decision=('approve', 'lgtm')"
+    # The full rerun dropped the dialog the previous run rendered.
+    assert [b.label for b in at.button] == ["Open"]
+
+
+def test_dialog_rerun_keeps_dialog_and_page() -> None:
+    """A dialog run redraws the dialog and keeps elements outside it."""
+    at = AppTest.from_function(_review_dialog_script).run()
+    at.text_input(key="outside").input("kept").run()
+    at.button(key="open").click().run()
+
+    at.button(key="ping").click().run()
+
+    assert at.session_state.main_runs == 3
+    assert [b.label for b in at.button] == ["Open", "Approve", "Reject", "Ping"]
+    assert at.text.values == ["decision=None", "pong"]
+    assert at.title[0].value == "Main"
+    assert at.text_input(key="outside").value == "kept"
+
+
+def test_change_inside_and_outside_dialog_reruns_whole_app() -> None:
+    """Changes inside and outside a dialog take a full rerun, which closes it."""
+    at = AppTest.from_function(_review_dialog_script).run()
+    at.button(key="open").click().run()
+
+    at.text_input(key="outside").input("outside")
+    at.button(key="ping").click().run()
+
+    assert at.session_state.main_runs == 3
+    assert [b.label for b in at.button] == ["Open"]
+
+
+def test_widget_in_fragment_reruns_only_fragment() -> None:
+    """A fragment run updates the fragment in place and keeps the page around it."""
+
+    def script() -> None:
+        import streamlit as st
+
+        st.session_state.setdefault("main_runs", 0)
+        st.session_state.main_runs += 1
+        st.text("header")
+
+        @st.fragment
+        def details() -> None:
+            if st.checkbox("Show details"):
+                st.text("details")
+            st.text("fragment end")
+
+        details()
+        st.text("footer")
+
+    at = AppTest.from_function(script).run()
+
+    at.checkbox[0].check().run()
+    assert at.session_state.main_runs == 1
+    assert at.text.values == ["header", "details", "fragment end", "footer"]
+
+    at.checkbox[0].uncheck().run()
+    assert at.session_state.main_runs == 1
+    assert at.text.values == ["header", "fragment end", "footer"]
+
+    # Without a staged interaction, run() reruns the whole app.
+    at.run()
+    assert at.session_state.main_runs == 2
+
+
+def test_unregistered_fragment_falls_back_to_full_rerun() -> None:
+    """A fragment the session no longer holds reruns the whole app instead."""
+
+    def script() -> None:
+        import streamlit as st
+
+        st.session_state.setdefault("main_runs", 0)
+        st.session_state.main_runs += 1
+
+        @st.fragment
+        def frag() -> None:
+            st.button("Inside")
+
+        frag()
+
+    at = AppTest.from_function(script).run()
+    at._fragment_storage.clear()
+
+    at.button[0].click().run()
+
+    assert not at.exception
+    assert at.session_state.main_runs == 2
+    assert len(at.button) == 1
+
+
+def test_switch_page_after_fragment_run(tmp_path: Path) -> None:
+    """A fragment run keeps the navigation registry that switch_page() resolves."""
+    (tmp_path / "home.py").write_text(
+        "import streamlit as st\n"
+        "@st.fragment\n"
+        "def frag():\n"
+        "    st.button('Inside', key='inside')\n"
+        "frag()\n"
+        "st.text('home page')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "other.py").write_text(
+        'import streamlit as st\nst.text("other page")\n', encoding="utf-8"
+    )
+    (tmp_path / "app.py").write_text(
+        "import streamlit as st\n"
+        "pg = st.navigation(\n"
+        "    [st.Page('home.py'), st.Page('other.py', url_path='elsewhere')]\n"
+        ")\n"
+        "pg.run()\n",
+        encoding="utf-8",
+    )
+
+    at = AppTest.from_file(tmp_path / "app.py").run()
+    at.button(key="inside").click().run()
+    assert at.text.values == ["home page"]
+
+    # The staged click is ignored: switching pages reruns the whole app.
+    at.button(key="inside").click()
+    at.switch_page("other.py").run()
+
+    assert at.text.values == ["other page"]
+
+
+def test_switch_page_by_path_from_fragment(tmp_path: Path) -> None:
+    """Page paths used inside a fragment resolve during a fragment run."""
+    (tmp_path / "home.py").write_text(
+        "import streamlit as st\n"
+        "@st.fragment\n"
+        "def frag():\n"
+        "    st.page_link('other.py')\n"
+        "    st.checkbox('Refresh', key='refresh')\n"
+        "    if st.button('Go', key='go'):\n"
+        "        st.switch_page('other.py')\n"
+        "frag()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "other.py").write_text(
+        'import streamlit as st\nst.text("other page")\n', encoding="utf-8"
+    )
+    (tmp_path / "app.py").write_text(
+        "import streamlit as st\n"
+        "st.navigation([st.Page('home.py'), st.Page('other.py')]).run()\n",
+        encoding="utf-8",
+    )
+
+    at = AppTest.from_file(tmp_path / "app.py").run()
+    at.checkbox(key="refresh").check().run()
+    assert not at.exception
+
+    at.button(key="go").click().run()
+
+    assert not at.exception
+    assert at.text.values == ["other page"]
+
+
+def test_fragment_run_after_redirecting_page_switch(tmp_path: Path) -> None:
+    """A page reached through an in-script switch_page() still gets fragment runs."""
+    (tmp_path / "home.py").write_text(
+        'import streamlit as st\nst.text("home page")\n', encoding="utf-8"
+    )
+    (tmp_path / "redirect.py").write_text(
+        "import streamlit as st\nst.switch_page('target.py')\n", encoding="utf-8"
+    )
+    (tmp_path / "target.py").write_text(
+        "import streamlit as st\n"
+        "st.session_state.setdefault('target_runs', 0)\n"
+        "st.session_state.target_runs += 1\n"
+        "@st.fragment\n"
+        "def frag():\n"
+        "    st.button('Inside', key='inside')\n"
+        "frag()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import streamlit as st\n"
+        "st.navigation(\n"
+        "    [st.Page('home.py'), st.Page('redirect.py'), st.Page('target.py')]\n"
+        ").run()\n",
+        encoding="utf-8",
+    )
+
+    at = AppTest.from_file(tmp_path / "app.py").run()
+    at.switch_page("redirect.py").run()
+    assert at.session_state.target_runs == 1
+
+    at.button(key="inside").click().run()
+
+    assert at.session_state.target_runs == 1
+    assert len(at.button) == 1
+
+
+def test_outer_fragment_run_drops_stale_nested_fragment_output() -> None:
+    """An outer fragment run removes what its nested fragment no longer renders."""
+
+    def script() -> None:
+        import streamlit as st
+
+        @st.fragment
+        def inner(count: int) -> None:
+            for i in range(count):
+                st.text(f"inner {i}")
+            st.button("Inner", key="inner")
+
+        @st.fragment
+        def outer() -> None:
+            many = st.checkbox("Many", value=True, key="many")
+            inner(3 if many else 1)
+
+        outer()
+
+    at = AppTest.from_function(script).run()
+    at.checkbox(key="many").uncheck().run()
+
+    assert at.text.values == ["inner 0"]
+    assert len(at.button) == 1
+
+
+def test_fragment_run_drops_previous_toasts() -> None:
+    """A toast from an earlier run is not shown again after a fragment run."""
+
+    def script() -> None:
+        import streamlit as st
+
+        @st.fragment
+        def notify() -> None:
+            if st.button("Notify"):
+                st.toast("saved")
+
+        @st.fragment
+        def other() -> None:
+            st.checkbox("Other")
+
+        notify()
+        other()
+
+    at = AppTest.from_function(script).run()
+    at.button[0].click().run()
+    assert at.toast.values == ["saved"]
+
+    at.checkbox[0].check().run()
+
+    assert not at.toast
+
+
+def test_unsubmitted_form_outside_fragment_keeps_fragment_run() -> None:
+    """A widget staged in an unsubmitted form doesn't widen a fragment run."""
+
+    def script() -> None:
+        import streamlit as st
+
+        st.session_state.setdefault("main_runs", 0)
+        st.session_state.main_runs += 1
+        with st.form("outside"):
+            st.text_input("Draft", key="draft")
+            st.form_submit_button("Save")
+
+        @st.fragment
+        def frag() -> None:
+            st.button("Inside", key="inside")
+
+        frag()
+
+    at = AppTest.from_function(script).run()
+    at.text_input(key="draft").input("pending")
+    at.button(key="inside").click().run()
+
+    assert at.session_state.main_runs == 1
+
+
+def test_ignored_widget_outside_fragment_keeps_fragment_run() -> None:
+    """A widget with on_change="ignore" doesn't widen a fragment run."""
+
+    def script() -> None:
+        import streamlit as st
+
+        st.session_state.setdefault("main_runs", 0)
+        st.session_state.main_runs += 1
+        st.text_input("Note", key="note", on_change="ignore")
+
+        @st.fragment
+        def frag() -> None:
+            st.button("Inside", key="inside")
+
+        frag()
+
+    at = AppTest.from_function(script).run()
+    at.text_input(key="note").input("later")
+    at.button(key="inside").click().run()
+
+    assert at.session_state.main_runs == 1
+    assert at.session_state.note == "later"
+
+
+def test_file_only_chat_submit_reruns_dialog() -> None:
+    """Files staged on a chat input inside a dialog rerun only the dialog."""
+
+    def script() -> None:
+        import streamlit as st
+
+        st.session_state.setdefault("main_runs", 0)
+        st.session_state.main_runs += 1
+
+        @st.dialog("Chat")
+        def chat() -> None:
+            submitted = st.chat_input("Ask", accept_file=True, key="ask")
+            if submitted:
+                st.text(f"files={[f.name for f in submitted.files]}")
+
+        if st.button("Open", key="open"):
+            chat()
+
+    at = AppTest.from_function(script).run()
+    at.button(key="open").click().run()
+    at.chat_input(key="ask").upload("notes.txt", b"hi", "text/plain").run()
+
+    assert at.session_state.main_runs == 2
+    assert at.text.values == ["files=['notes.txt']"]
+
+
+def test_interactions_in_two_fragments_rerun_whole_app() -> None:
+    """Interactions staged in two fragments take a full rerun."""
+
+    def script() -> None:
+        import streamlit as st
+
+        st.session_state.setdefault("main_runs", 0)
+        st.session_state.main_runs += 1
+
+        @st.fragment
+        def first() -> None:
+            st.checkbox("First")
+
+        @st.fragment
+        def second() -> None:
+            st.checkbox("Second")
+
+        first()
+        second()
+
+    at = AppTest.from_function(script).run()
+    at.checkbox[0].check()
+    at.checkbox[1].check().run()
+
+    assert at.session_state.main_runs == 2
+    assert [c.value for c in at.checkbox] == [True, True]
 
 
 def test_session_state_get_returns_script_value() -> None:

@@ -18,8 +18,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "streamlit"
-version = "1.65.0"
-description = "A faster way to build and share data apps"
+version = "1.68.0"
+description = "The agent-native framework for data apps and dashboards"
 # Note: README.md is in the repo root. The build process copies it to lib/
 # before building. See .github/workflows/release.yml.
 readme = "README.md"
@@ -36,6 +36,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Database :: Front-Ends",
   "Topic :: Office/Business :: Financial :: Spreadsheet",
   "Topic :: Scientific/Engineering :: Information Analysis",
@@ -72,18 +73,21 @@ dependencies = [
   # string columns.
   "pandas>=1.5.3,<4",
   # 9.2.0 is the first release that publishes Python 3.11 wheels.
-  "pillow>=9.2.0,<13",
+  "pillow>=9.2.0,<14",
   "pydeck>=0.8.0b4,<1",
   # Release builds generate Python protobuf code with protoc 26.1, whose
   # corresponding minimum runtime version is protobuf 5.26.1.
   "protobuf>=5.26.1,<8",
-  # 10.0.1 is the first release that publishes Python 3.11 wheels.
+  # 12.0.0 is the first release whose `ChunkedArray.to_pandas()` returns a
+  # pandas extension column, such as periods and intervals, instead of its
+  # Arrow storage.
+  # 26.0.0 is the first release with CPython 3.15 wheels. Cap at the next
+  # major (<27) so 26.x can install.
+  # See https://github.com/streamlit/streamlit/issues/17422.
   # PyArrow 25.0.0 can segfault when first imported from a short-lived worker thread.
   # See https://github.com/apache/arrow/issues/50471.
-  "pyarrow>=10.0.1,!=25.0.0,<26",
+  "pyarrow>=12.0.0,!=25.0.0,<27",
   "requests>=2.27,<3",
-  # Writes credentials and `streamlit config show` output. Reading uses stdlib tomllib.
-  "tomli-w>=1.0.0,<2",
   # Starlette requires typing-extensions >= 4.10.
   "typing-extensions>=4.10.0,<5",
   # ASGI web-framework. 0.46.0 is the first version whose `GZipMiddleware`
@@ -92,8 +96,6 @@ dependencies = [
   "starlette>=0.46.0,<2",
   # ASGI server:
   "uvicorn>=0.30.0,<1",
-  # Faster http parsing for Starlette server:
-  "httptools>=0.6.3,<1",
   # Required by starlette:
   "anyio>=4.0.0,<5",
   # Required for file-upload support:
@@ -104,7 +106,7 @@ dependencies = [
   "itsdangerous>=2.1.2,<3",
   # Don't require watchdog on MacOS, since it'll fail without xcode tools.
   # Without watchdog, we fallback to a polling file watcher to check for app changes.
-  "watchdog>=2.1.5,<7; platform_system != 'Darwin'",
+  "watchdog>=2.1.5,<8; platform_system != 'Darwin'",
 ]
 
 [project.optional-dependencies]
@@ -133,6 +135,10 @@ charts = [
 sql = ["SQLAlchemy>=2.0.0"]
 # Optional dependency for better performance:
 performance = [
+  # httptools speeds up HTTP parsing in uvicorn. Without it, uvicorn falls back
+  # to its pure-Python h11 parser. 0.9.0 is the first release with CPython 3.15
+  # wheels; the floor stays 0.6.3 so older Python can keep earlier releases.
+  "httptools>=0.6.3",
   # orjson speeds up large plotly figure processing by 5-10x:
   "orjson>=3.5.0",
   # uvloop speeds up the event loop:
@@ -202,6 +208,10 @@ filterwarnings = [
   "ignore:The converter attribute was deprecated:matplotlib.MatplotlibDeprecationWarning:plotly.*:",
   # Altair selection deduplication warning - informational, not actionable
   "ignore:Automatically deduplicated selection parameter:UserWarning:",
+  # PyArrow <24 converts tz-aware pandas columns via Series.values, which pandas
+  # 3.1 deprecates. Drop this with the PyArrow <24 cap in the root pyproject.toml.
+  # No category: pandas.errors.Pandas4Warning doesn't exist before pandas 3.1.
+  "ignore:Series.values returning an ndarray that drops timezone:",
 
   # Pytest plugin compatibility
   # asyncio_default_fixture_loop_scope is required for pytest-asyncio but may

@@ -18,12 +18,13 @@ from __future__ import annotations
 
 import unittest
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
 from parameterized import parameterized
 
 from streamlit import config
+from streamlit.runtime.secrets import Secrets
 from streamlit.web.server import server_util
 from tests import testutil
 
@@ -258,3 +259,57 @@ def test_get_cookie_secret(
 
     if not toml_exists:
         secrets_mock.get.assert_not_called()
+
+
+def test_get_cookie_secret_falls_back_when_secrets_toml_is_malformed() -> None:
+    """Malformed secrets.toml must not abort cookie-secret lookup."""
+    secrets = Secrets()
+    with (
+        patch("streamlit.web.server.server_util.secrets_singleton", secrets),
+        testutil.patch_config_options(
+            {
+                "server.cookieSecret": "from-config",
+                "secrets.files": ["/mock/secrets.toml"],
+            }
+        ),
+        patch("builtins.open", mock_open(read_data="SMTP_PORT = ---\n")),
+        patch("streamlit.watcher.path_watcher.watch_file"),
+    ):
+        assert server_util.get_cookie_secret() == "from-config"
+
+
+def test_is_url_from_allowed_origins_skips_ip_lookups_for_allowlisted_origin() -> None:
+    """Configured origins are accepted without the blocking IP lookups."""
+    with (
+        testutil.patch_config_options(
+            {
+                "server.enableCORS": True,
+                "server.corsAllowedOrigins": ["https://embed.example"],
+            }
+        ),
+        patch("streamlit.net_util.get_internal_ip") as mock_get_internal_ip,
+        patch("streamlit.net_util.get_external_ip") as mock_get_external_ip,
+    ):
+        assert server_util.is_url_from_allowed_origins("https://embed.example")
+
+    mock_get_internal_ip.assert_not_called()
+    mock_get_external_ip.assert_not_called()
+
+
+def test_is_url_from_allowed_origins_falls_back_to_external_ip() -> None:
+    """Origins outside the allowlist still match the machine's external IP."""
+    with (
+        testutil.patch_config_options(
+            {
+                "server.enableCORS": True,
+                "server.corsAllowedOrigins": ["https://embed.example"],
+            }
+        ),
+        patch("streamlit.net_util.get_internal_ip", return_value="10.0.0.1"),
+        patch(
+            "streamlit.net_util.get_external_ip", return_value="1.2.3.4"
+        ) as mock_get_external_ip,
+    ):
+        assert server_util.is_url_from_allowed_origins("http://1.2.3.4:8501")
+
+    mock_get_external_ip.assert_called_once()

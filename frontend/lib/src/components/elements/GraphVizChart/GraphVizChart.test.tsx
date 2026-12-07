@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import { createElement } from "react"
+
 import { screen } from "@testing-library/react"
 import { graphviz } from "d3-graphviz"
 import type { Mock, MockInstance } from "vitest"
@@ -28,6 +30,7 @@ import GraphVizChart, {
   LOG,
   sanitizeGraphVizLinkUris,
 } from "./GraphVizChart"
+import { StyledGraphVizChart } from "./styled-components"
 
 interface MockGraphvizChain {
   zoom: () => MockGraphvizChain
@@ -48,7 +51,7 @@ const createChainableMethods = (renderDotImpl?: Mock): MockGraphvizChain => {
     scale: () => chainable,
     engine: () => chainable,
     renderDot:
-      renderDotImpl ||
+      renderDotImpl ??
       vi.fn((_spec: string, callback?: () => void) => {
         callback?.()
 
@@ -129,6 +132,28 @@ describe("GraphVizChart Element", () => {
 
     expect(logErrorSpy).not.toHaveBeenCalled()
     expect(graphviz).toHaveBeenCalled()
+  })
+
+  it("keeps the natural SVG size for a stretch-height chart", () => {
+    const chain = createChainableMethods()
+    const widthSpy = vi.spyOn(chain, "width")
+    const heightSpy = vi.spyOn(chain, "height")
+    ;(graphviz as Mock).mockReturnValue(chain)
+
+    render(
+      <GraphVizChart
+        {...getProps()}
+        widthConfig={{ useContent: true }}
+        heightConfig={{ useStretch: true }}
+      />
+    )
+
+    expect(chain.renderDot).toHaveBeenCalled()
+    // Measured sizes written into the SVG would feed back into the layout.
+    expect(widthSpy).not.toHaveBeenCalled()
+    expect(heightSpy).not.toHaveBeenCalled()
+    // CSS scales the chart to the stretched height instead.
+    expect(screen.getByTestId("stGraphVizChart")).toHaveStyle("height: 100%;")
   })
 
   it("should update chart and log error when crashes", () => {
@@ -271,5 +296,24 @@ describe("GraphVizChart Element", () => {
     sanitizeGraphVizLinkUris(container)
 
     expect(link.getAttribute("xlink:href")).toBe("#")
+  })
+})
+
+describe("StyledGraphVizChart print layout", () => {
+  it("prints the svg as a block so it stays in the flow", () => {
+    const before = document.querySelectorAll("style").length
+    render(
+      createElement(StyledGraphVizChart, {
+        shouldUseFullWidth: true,
+        shouldUseFullHeight: false,
+      })
+    )
+    const css = [...document.querySelectorAll("style")]
+      .slice(before)
+      .map(style => style.textContent ?? "")
+      .join("\n")
+
+    expect(css).toContain("@media print")
+    expect(css).toContain("display:block")
   })
 })

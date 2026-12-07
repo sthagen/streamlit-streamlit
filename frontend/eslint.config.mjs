@@ -221,6 +221,20 @@ export const getNoRestrictedProperties = ({
   ]
 }
 
+// Base options for @typescript-eslint/strict-boolean-expressions. Scoped
+// blocks below tighten individual options for directories with no remaining
+// violations.
+const strictBooleanExpressionsOptions = {
+  allowString: true,
+  allowNumber: true,
+  allowNullableObject: true,
+  allowNullableBoolean: false,
+  allowNullableString: true,
+  allowNullableNumber: true,
+  allowNullableEnum: true,
+  allowAny: true,
+}
+
 export default defineConfig([
   // Base recommended configs
   eslint.configs.recommended,
@@ -655,21 +669,58 @@ export default defineConfig([
       "streamlit-custom/enforce-memo": "error",
     },
   },
-  // `||` drops 0, "", and false. Enabled directory-by-directory.
-  // Keep `||` where a blank string or false means unset, and for boolean OR.
-  // Use `??` where 0 is a real value (for example a color channel).
+  // `||` drops 0, "", and false. Keep `||` where a blank string or false
+  // means unset, and where `||` combines booleans. Use `??` where only
+  // null and undefined mean missing, including an explicit 0.
   {
-    files: [
-      "**/components/widgets/**/*.{ts,tsx}",
-      "**/components/shared/StreamlitMarkdown/**/*.{ts,tsx}",
-      "**/components/shared/Icon/**/*.{ts,tsx}",
-      "**/theme/utils.ts",
-      "**/theme/utils.test.ts",
-      "**/DeckGlJsonChart/utils/colors.ts",
-      "**/DeckGlJsonChart/utils/colors.test.ts",
-    ],
+    files: ["**/*.{ts,tsx}"],
     rules: {
       "@typescript-eslint/prefer-nullish-coalescing": "error",
+    },
+  },
+  // Flags redundant optional chains and always-true checks.
+  // Tests stay off until they are cleaned up.
+  {
+    files: ["**/*.{ts,tsx}"],
+    ignores: ["**/*.test.ts", "**/*.test.tsx"],
+    rules: {
+      "@typescript-eslint/no-unnecessary-condition": "error",
+    },
+  },
+  // A nullable boolean in a condition treats a missing value like `false`.
+  // Default it, or compare with `=== true`. Negate with `!== true`; the
+  // rule's suggested `=== false` is false for null and undefined. The rule
+  // always reports mixed-type unions (for example `string | number`); disable
+  // those inline with a reason. Other types, including `any`, stay allowed.
+  // The rule covers every package, tests included. The glob has no package
+  // prefix because `app/eslint.config.mjs` re-exports this config, and globs
+  // resolve relative to that file.
+  {
+    files: ["**/*.{ts,tsx}"],
+    rules: {
+      "@typescript-eslint/strict-boolean-expressions": [
+        "error",
+        strictBooleanExpressionsOptions,
+      ],
+    },
+  },
+  // A nullable string in a condition treats `""` like a missing value. Use
+  // `isNullOrEmptyString` from `@streamlit/utils` when `""` means unset, or
+  // compare with `null` / `undefined` when the value is never empty. Other
+  // directories stay on the base options until they are cleaned up. Globs
+  // resolve from the directory of the config ESLint loads. Linting `lib`
+  // loads this file, so these globs need the `lib/` prefix.
+  {
+    files: [
+      "lib/src/components/elements/**/*.{ts,tsx}",
+      "lib/src/components/shared/**/*.{ts,tsx}",
+      "lib/src/components/widgets/**/*.{ts,tsx}",
+    ],
+    rules: {
+      "@typescript-eslint/strict-boolean-expressions": [
+        "error",
+        { ...strictBooleanExpressionsOptions, allowNullableString: false },
+      ],
     },
   },
   // Styled components files
@@ -685,6 +736,7 @@ export default defineConfig([
     "eslint.config.mjs",
     "app/eslint.config.mjs",
     "vitest.config.mts",
+    "vitest.jsdom-env.ts",
     "vitest.setup.ts",
     "**/vite.config.ts",
     "lib/src/proto.js",

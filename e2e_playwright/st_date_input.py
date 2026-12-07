@@ -264,3 +264,69 @@ st.write("Ignore date value:", ignore_date)
 # can blur-commit the dirty field and rerun in one action.
 if st.sidebar.button("Apply ignore date", key="apply_ignore_date"):
     st.write("Applied ignore date value:", ignore_date)
+
+st.markdown("Required date inputs:")
+
+with st.form("required_date_input_form", clear_on_submit=True):
+    st.date_input(
+        "Required date",
+        value=None,
+        key="required_date",
+        required=True,
+    )
+    st.date_input(
+        "Required range",
+        value=[],
+        key="required_range",
+        required=True,
+    )
+    required_form_submitted = st.form_submit_button("Submit required date input form")
+
+st.write("required form submitted:", required_form_submitted)
+st.write("required date:", st.session_state.get("required_date"))
+st.write("required range:", st.session_state.get("required_range"))
+
+required_standalone = st.date_input(
+    "Required standalone",
+    value=None,
+    key="required_standalone",
+    required=True,
+)
+st.write("required standalone:", required_standalone)
+
+required_standalone_range = st.date_input(
+    "Required standalone range",
+    value=[],
+    key="required_standalone_range",
+    required=True,
+)
+st.write("required standalone range:", required_standalone_range)
+
+st.date_input(
+    "Required hidden",
+    value=None,
+    key="required_hidden",
+    required=True,
+    label_visibility="hidden",
+)
+
+
+v_avail = st.date_input(
+    "Weekdays only",
+    date(2024, 3, 8),
+    min_value=date(2024, 1, 1),
+    max_value=date(2024, 12, 31),
+    disabled_dates=["saturday", "sunday"],
+    key="weekdays_only",
+)
+st.write("Value weekdays only:", v_avail)
+
+v_avail_range = st.date_input(
+    "Weekdays only range",
+    (date(2024, 3, 8), date(2024, 3, 11)),
+    min_value=date(2024, 1, 1),
+    max_value=date(2024, 12, 31),
+    disabled_dates=["saturday", "sunday"],
+    key="weekdays_only_range",
+)
+st.write("Value weekdays only range:", v_avail_range)

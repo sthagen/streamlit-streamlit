@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal, cast
 
 from streamlit import dataframe_util
+from streamlit.elements.lib import agent_data, agent_spec
 from streamlit.elements.lib.layout_utils import create_layout_config
 from streamlit.elements.lib.pandas_styler_utils import marshall_styler
 from streamlit.elements.lib.utils import normalize_alt
@@ -116,7 +117,7 @@ def _compute_hide_index(
     # For Styler objects, check the underlying data
     if dataframe_util.is_pandas_styler(data):
         # Styler.data is the underlying DataFrame
-        return dataframe_util.has_range_index(data.data)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        return dataframe_util.has_range_index(data.data)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     # If data is already a pandas DataFrame, check directly without conversion
     if isinstance(data, pd.DataFrame):
@@ -411,7 +412,29 @@ class TableMixin:
         if normalized_alt is not None:
             proto.alt = normalized_alt
 
-        return self.dg._enqueue("table", proto, layout_config=layout_config)
+        return self.dg._enqueue(
+            "table",
+            proto,
+            layout_config=layout_config,
+            # The schema and row preview are derived facts about the payload,
+            # not command parameters.
+            agent_props=agent_spec.element(
+                "table",
+                data_builder=lambda: agent_data.arrow(
+                    proto.arrow_data.data,
+                    coordinates=self.dg._get_write_delta_path_str(),
+                ),
+                # `border` is surface styling; `hide_index` and `hide_header`
+                # stay because they change which data is presented.
+                hide_index=proto.hide_index,
+                hide_header=proto.hide_header,
+                # A Styler's `set_caption` text, shown below the table.
+                caption=proto.arrow_data.styler.caption or None,
+                alt=normalized_alt,
+            )
+            if agent_spec.is_recording()
+            else None,
+        )
 
     @property
     def dg(self) -> DeltaGenerator:

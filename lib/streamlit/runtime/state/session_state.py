@@ -70,6 +70,7 @@ from streamlit.runtime.state.common import (
     is_array_value_field_name,
     is_element_id,
     is_keyed_element_id,
+    unpack_widget_state_value,
 )
 from streamlit.runtime.state.presentation import apply_presenter
 from streamlit.runtime.state.query_params import (
@@ -192,22 +193,7 @@ class WStates(MutableMapping[str, Any]):
             "ValueFieldName",
             wstate.value.WhichOneof("value"),
         )
-        value = (
-            wstate.value.__getattribute__(value_field_name)
-            if value_field_name is not None  # None if the widget value was cleared
-            else None
-        )
-
-        if is_array_value_field_name(value_field_name):
-            # Array types are messages with data in a `data` field
-            value = value.data
-        elif value_field_name == "json_value":
-            value = json.loads(cast("str", value))
-        elif value_field_name == "string_trigger_value":
-            # StringTriggerValue is a message with data in a `data` field
-            value = value.data
-
-        deserialized = metadata.deserializer(value)
+        deserialized = metadata.deserializer(unpack_widget_state_value(wstate.value))
 
         # Update metadata to reflect information from WidgetState proto
         self.set_widget_metadata(
@@ -238,13 +224,13 @@ class WStates(MutableMapping[str, Any]):
     def keys(self) -> KeysView[str]:
         return KeysView(self.states)
 
-    def items(self) -> set[tuple[str, Any]]:  # type: ignore[override] # ty: ignore[invalid-method-override]
+    def items(self) -> set[tuple[str, Any]]:  # type: ignore[override] # ty: ignore[incompatible-method-override]
         return {(k, self[k]) for k in self}
 
-    def values(self) -> set[Any]:  # type: ignore[override] # ty: ignore[invalid-method-override]
+    def values(self) -> set[Any]:  # type: ignore[override] # ty: ignore[incompatible-method-override]
         return {self[wid] for wid in self}
 
-    def update(self, other: WStates) -> None:  # type: ignore[override] # ty: ignore[invalid-method-override]
+    def update(self, other: WStates) -> None:  # type: ignore[override] # ty: ignore[incompatible-method-override]
         """Copy all widget values and metadata from 'other' into this mapping,
         overwriting any data in this mapping that's also present in 'other'.
         """
@@ -691,6 +677,11 @@ class SessionState:
         default=None, repr=False
     )
 
+    # User keys that widget callbacks set before the script body of this run.
+    # check_session_state_rules skips its duplicate-value warning for these keys,
+    # because setting a key from a callback is the supported way to reset a widget.
+    _keys_set_by_callbacks: frozenset[str] = field(default_factory=frozenset)
+
     def __repr__(self) -> str:
         return util.repr_(self)
 
@@ -714,6 +705,7 @@ class SessionState:
         """Reset self completely, clearing all current and old values."""
         self._old_state.clear()
         self._new_session_state.clear()
+        self._keys_set_by_callbacks = frozenset()
         self._new_widget_state.clear()
         self._key_id_mapper.clear()
         self._query_param_bound_widget_ids.clear()
@@ -762,6 +754,10 @@ class SessionState:
     def is_new_state_value(self, user_key: str) -> bool:
         """True if a value with the given key is in the current session state."""
         return user_key in self._new_session_state
+
+    def was_set_by_callback(self, user_key: str) -> bool:
+        """True if a widget callback set the key before the script body of this run."""
+        return user_key in self._keys_set_by_callbacks
 
     def reset_state_value(self, user_key: str, value: Any | None) -> None:
         """Reset a new session state value to a given value
@@ -923,6 +919,7 @@ class SessionState:
         """
         self._reset_triggers()
         self._compact_state()
+        self._keys_set_by_callbacks = frozenset()
         if fresh_widget_states is not None:
             if is_history_navigation:
                 fresh_widget_states = self._omit_query_bound_widget_states(
@@ -937,6 +934,9 @@ class SessionState:
                 )
             finally:
                 self._current_interaction_widget_states = None
+            # Only callbacks have written to _new_session_state since _compact_state
+            # emptied it above, so every key it holds now came from a callback.
+            self._keys_set_by_callbacks = frozenset(self._new_session_state)
         if replay_trigger_states is not None:
             self._overlay_replay_trigger_states(
                 replay_trigger_states,
@@ -1328,7 +1328,7 @@ class SessionState:
 
         try:
             new_val = self._new_widget_state.get(wid)
-        except KeyError:
+        except KeyError:  # pragma: no cover - defensive, Mapping.get returns None
             new_val = None
         old_val = self._old_state.get(wid)
 
@@ -1450,7 +1450,7 @@ class SessionState:
                 user_key = wid_key_map[key]
                 try:
                     preserved_by_key[user_key] = self._getitem(key, user_key)
-                except KeyError:
+                except KeyError:  # pragma: no cover - defensive, key is in _old_state
                     preserved_by_key[user_key] = self._old_state[key]
                 self._persist_tracker.note_preserved_value(
                     key, user_key, ctx.page_script_hash
@@ -1523,6 +1523,48 @@ class SessionState:
         # widget IDs while preserving currently mapped keyed widgets.
         self._query_param_bound_widget_ids.intersection_update(wid_key_map.keys())
         self._persist_tracker.prune(wid_key_map.keys(), self._old_state)
+
+    def get_widget_metadata(self, widget_id: str) -> WidgetMetadata[Any] | None:
+        """Return the latest metadata retained for a widget id, if any."""
+        return self._get_widget_metadata(widget_id)
+
+    def get_widget_id_from_key(self, user_key: str) -> str | None:
+        """Return the element ID the widget with ``user_key`` last registered under.
+
+        The mapping outlives the widget, like its metadata: a widget that
+        stopped rendering keeps its entry until its key is reused or deleted.
+        Returns ``None`` when no widget ever registered ``user_key``.
+        """
+        return self._key_id_mapper.get_id_from_key(user_key)
+
+    def get_widget_value(self, widget_id: str) -> Any:
+        """Return the value a widget currently holds.
+
+        Check a value set through ``st.session_state`` first, then this run's
+        widget state, then the previous run. Raises KeyError when none holds a
+        value. A custom component can make ``st.session_state`` differ, because
+        it builds a display value from what was stored.
+
+        A still-serialized ``st.chat_input`` proto is read as its text (``None``
+        when unset) without running the deserializer that removes uploaded files.
+        """
+        user_key = self._key_id_mapper.id_key_mapping.get(widget_id)
+        if user_key is not None:
+            try:
+                return self._new_session_state[user_key]
+            except KeyError:
+                pass
+        wstate = self._new_widget_state.states.get(widget_id)
+        if (
+            isinstance(wstate, Serialized)
+            and wstate.value.WhichOneof("value") == "chat_input_value"
+        ):
+            chat_value = wstate.value.chat_input_value
+            # An unset field reads back as ``""``, which is an unfired trigger.
+            if not chat_value.HasField("data"):
+                return None
+            return chat_value.data
+        return self._getitem(widget_id, user_key)
 
     def _get_widget_metadata(self, widget_id: str) -> WidgetMetadata[Any] | None:
         """Return the metadata for a widget id from the current widget state."""

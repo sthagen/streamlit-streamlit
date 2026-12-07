@@ -50,7 +50,7 @@ export const StyledDateFieldContainer = styled.div({
 
 export const StyledDateField = styled("div", {
   shouldForwardProp: (prop: string) => !prop.startsWith("$"),
-})<{ $isRange?: boolean }>(({ theme, $isRange }) => ({
+})<{ $isRange?: boolean }>(({ theme, $isRange = false }) => ({
   flex: $isRange ? "0 0 auto" : "1 0 auto",
   minWidth: 0,
   ...($isRange && {
@@ -125,7 +125,7 @@ export const StyledDateFieldsScroller = styled.div({
 /** Uses RAC `Group` instead of `DateInput` to allow custom segment ordering. */
 export const StyledDateFieldInput = styled(Group, {
   shouldForwardProp: (prop: string) => !prop.startsWith("$"),
-})<{ $isRange?: boolean }>(({ theme, $isRange }) => ({
+})<{ $isRange?: boolean }>(({ theme, $isRange = false }) => ({
   display: "flex",
   alignItems: "center",
   flex: "1 0 auto",
@@ -154,11 +154,11 @@ export const StyledDateSegment = styled(DateSegment)(({ theme }) => {
     fontWeight: theme.fontWeights.normal,
     whiteSpace: "pre",
     "&[data-type=literal]": {
-      color: theme.colors.fadedText60,
+      color: theme.colors.fadedText70,
       padding: 0,
     },
     "&[data-placeholder]": {
-      color: theme.colors.fadedText60,
+      color: theme.colors.fadedText70,
     },
     // Must come after placeholder so focused contrast always wins.
     "&[data-focused]": {
@@ -176,7 +176,7 @@ export const StyledDateSegment = styled(DateSegment)(({ theme }) => {
 })
 
 export const StyledRangeSeparator = styled.span(({ theme }) => ({
-  color: theme.colors.fadedText60,
+  color: theme.colors.fadedText70,
   paddingLeft: theme.spacing.twoXS,
   paddingRight: theme.spacing.twoXS,
   flexShrink: 0,
@@ -247,9 +247,8 @@ export const StyledVisuallyHidden = styled.span(visuallyHiddenStyle)
 // ---------------------------------------------------------------------------
 
 export const StyledCalendarPopover = styled.div(({ theme }) => {
-  // In the sidebar, bgColor and secondaryBg are swapped (bgColor = sidebar
-  // background, secondaryBg = main panel white). Overlays should always use the
-  // "main panel" white regardless of which container triggered them.
+  // In the sidebar, secondaryBg is the widget/surface color. Overlays opened
+  // from the sidebar should use that surface rather than the sidebar page bg.
   const overlayBg = theme.inSidebar
     ? theme.colors.secondaryBg
     : theme.colors.bgColor
@@ -353,7 +352,7 @@ export const StyledQuickSelectLabel = styled.div(({ theme }) => ({
 
 export const StyledQuickSelectTrigger = styled(Button, {
   shouldForwardProp: (prop: string) => !prop.startsWith("$"),
-})<{ $isPlaceholder?: boolean }>(({ theme, $isPlaceholder }) => ({
+})<{ $isPlaceholder?: boolean }>(({ theme, $isPlaceholder = false }) => ({
   appearance: "none",
   display: "flex",
   alignItems: "center",
@@ -361,7 +360,7 @@ export const StyledQuickSelectTrigger = styled(Button, {
   border: "none",
   borderRadius: theme.radii.sm,
   backgroundColor: "transparent",
-  color: $isPlaceholder ? theme.colors.fadedText60 : theme.colors.bodyText,
+  color: $isPlaceholder ? theme.colors.fadedText70 : theme.colors.bodyText,
   fontSize: theme.fontSizes.sm,
   fontWeight: theme.fontWeights.normal,
   cursor: "pointer",
@@ -385,7 +384,7 @@ export const StyledQuickSelectTrigger = styled(Button, {
 /** Popover shell shared by quick-select and calendar header pickers. */
 export const StyledDropdownPopover = styled(Popover)(({ theme }) => ({
   ...getPopoverContainerStyle(theme),
-  // Same sidebar swap as StyledCalendarPopover — use "main panel" white.
+  // Same as StyledCalendarPopover: sidebar overlays use the widget surface.
   backgroundColor: theme.inSidebar
     ? theme.colors.secondaryBg
     : theme.colors.bgColor,
@@ -462,6 +461,21 @@ export const StyledCalendarHeaderSelectTrigger = styled(Button)(
 export const StyledCalendarHeaderSelectChevron = styled.div(({ theme }) => ({
   display: "flex",
   color: theme.colors.fadedText60,
+}))
+
+/**
+ * Plain month or year text when min/max leave at most one choice.
+ * Uses the select trigger's type size, weight, and padding so the text
+ * lines up with a neighboring dropdown.
+ */
+export const StyledCalendarHeaderStaticLabel = styled.span(({ theme }) => ({
+  display: "inline-flex",
+  alignItems: "center",
+  padding: `${theme.spacing.twoXS} ${theme.spacing.twoXS}`,
+  color: theme.colors.bodyText,
+  fontSize: theme.fontSizes.sm,
+  fontWeight: theme.fontWeights.semiBold,
+  maxWidth: "100%",
 }))
 
 export const StyledCalendarHeadingFallback = styled.div(visuallyHiddenStyle)
@@ -649,10 +663,20 @@ export const StyledCalendarCell = styled(CalendarCell, {
       boxShadow: `inset 0 0 0 ${borderWidth} ${primary}`,
     },
 
-    "&[data-disabled], &[data-unavailable]": {
+    "&[data-disabled]": {
       color: theme.colors.fadedText40,
       cursor: "not-allowed",
       boxShadow: "none",
+    },
+
+    // Availability-blocked cells: strike-through at full contrast, still
+    // focusable (keep the focus ring). Out-of-range cells can also carry
+    // data-unavailable; :not([data-disabled]) leaves them to the style above.
+    "&[data-unavailable]:not([data-disabled])": {
+      color: theme.colors.bodyText,
+      textDecoration: "line-through",
+      textDecorationThickness: "1px",
+      cursor: "not-allowed",
     },
 
     "&[data-outside-month]": {
@@ -662,8 +686,9 @@ export const StyledCalendarCell = styled(CalendarCell, {
     // React Aria sets data-today; :not([data-outside-month]) keeps the
     // mark on the visible month only. Underline intentionally blends with
     // the primary fill when today is also selected. Hardcoded px because
-    // text-decoration has no related theme token.
-    "&[data-today]:not([data-outside-month])": {
+    // text-decoration has no related theme token. Keep line-through when
+    // today itself is unavailable.
+    "&[data-today]:not([data-outside-month]):not([data-unavailable])": {
       textDecorationLine: "underline",
       textDecorationColor: primary,
       textDecorationThickness: "2px",

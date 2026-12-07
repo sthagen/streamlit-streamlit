@@ -128,7 +128,7 @@ const getWidth = (
 ): LayoutDimensionConfig => {
   // The current behaviour is for useContainerWidth to take precedence over
   // width, see arrow.py for reference.
-  if (subElement?.useContainerWidth) {
+  if (subElement?.useContainerWidth === true) {
     return { type: DimensionType.STRETCH }
   }
 
@@ -136,12 +136,17 @@ const getWidth = (
   // since some integrations cache the messages and we want to ensure that the FE
   // can still support old message formats.
   const isStretch =
-    element.widthConfig?.useStretch || subElement?.widthConfig?.useStretch
+    element.widthConfig?.useStretch === true ||
+    subElement?.widthConfig?.useStretch === true
   const isContent =
-    element?.widthConfig?.useContent || subElement?.widthConfig?.useContent
+    element.widthConfig?.useContent === true ||
+    subElement?.widthConfig?.useContent === true
+  // An explicit element width of 0 still counts as a pixel width; `!!` alone
+  // would treat it as unset. A sub-element `pixelWidth` of 0 stays unset,
+  // because `isPositiveNumber(0)` would otherwise turn it into a 0px width.
   const isPixel =
-    element?.widthConfig?.pixelWidth ||
-    subElement?.widthConfig?.pixelWidth ||
+    !!element.widthConfig?.pixelWidth ||
+    !!subElement?.widthConfig?.pixelWidth ||
     element.widthConfig?.pixelWidth === 0
   const isRem = element.widthConfig?.remWidth
 
@@ -183,8 +188,8 @@ const getHeight = (
   // We need to support old height configurations for backwards compatibility,
   // since some integrations cache the messages and we want to ensure that the FE
   // can still support old message formats.
-  const isStretch = !!element.heightConfig?.useStretch
-  const isContent = !!element.heightConfig?.useContent
+  const isStretch = element.heightConfig?.useStretch === true
+  const isContent = element.heightConfig?.useContent === true
   const isPixel =
     !!element.heightConfig?.pixelHeight ||
     element.heightConfig?.pixelHeight === 0
@@ -311,14 +316,6 @@ export const useLayoutStyles = ({
 }: UseLayoutStylesArgs): UseLayoutStylesShape => {
   const flexContext = useContext(FlexContext)
   const layoutStyles = useMemo((): UseLayoutStylesShape => {
-    if (!element) {
-      return {
-        width: "auto",
-        height: "auto",
-        overflow: "visible",
-      }
-    }
-
     const widthConfig = getWidth(element, subElement)
     let width: React.CSSProperties["width"]
     let minWidth: React.CSSProperties["minWidth"]
@@ -348,13 +345,13 @@ export const useLayoutStyles = ({
     // Apply min-width protection inside content-width containers to prevent elements
     // from becoming too narrow when the container shrinks to fit its content.
     if (
-      flexContext?.isInContentWidthContainer &&
+      flexContext?.isInContentWidthContainer === true &&
       widthConfig.type === DimensionType.STRETCH &&
       minStretchBehavior !== undefined
     ) {
       minWidth = calculateMinWidthWithParentConstraint(
         minStretchBehavior,
-        flexContext?.parentWidth
+        flexContext.parentWidth
       )
     }
 
@@ -398,12 +395,25 @@ export const useLayoutStyles = ({
         assertNever(heightConfig)
     }
 
-    const flex = getFlex(
+    let flex = getFlex(
       widthConfig,
       heightConfig,
       direction,
       minStretchBehavior
     )
+
+    // A pixel `row_height` cell is a definite-height column. Stretch
+    // children take the leftover space (`flex-basis: 0%`) so a heading
+    // above a chart does not make the chart 100% of the whole cell.
+    // Horizontal stretch keeps the min/max heights set above.
+    if (
+      flexContext?.verticalStretchGrows === true &&
+      direction === Direction.VERTICAL &&
+      heightConfig.type === DimensionType.STRETCH
+    ) {
+      flex = "1 1 0%"
+      minHeight = 0
+    }
 
     const textAlign = getTextAlignmentStyle(
       "textAlignmentConfig" in element

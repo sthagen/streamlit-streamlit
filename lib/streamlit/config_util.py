@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-from streamlit import cli_util, url_util
+from streamlit import cli_util, toml_writer, url_util
 from streamlit.config_option import ConfigOption
 from streamlit.elements.lib.color_util import is_css_color_like
 from streamlit.errors import (
@@ -49,10 +49,10 @@ def _dump_toml_value(key: str, value: Any) -> str:
     if value is None:
         return ""
 
-    # Imported here so a normal script run does not load tomli_w.
-    import tomli_w
-
-    return tomli_w.dumps({key: value})
+    try:
+        return toml_writer.dumps_assignment(key, value)
+    except TypeError as ex:
+        raise TypeError(f"Cannot show config option {key!r}: {ex}") from ex
 
 
 def _comment_toml(toml_text: str) -> str:
@@ -200,8 +200,7 @@ def show_config(
                 )
 
             toml_default = _dump_toml_value("default", option.default_val).strip()
-            # Drop an assignment prefix so the comment shows the value. A table
-            # dump (``[default]``) has no prefix, so removeprefix leaves it.
+            # Drop the assignment prefix so the comment shows the value.
             toml_default = toml_default.removeprefix("default = ").strip()
 
             if len(toml_default) > 0:

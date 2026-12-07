@@ -46,8 +46,8 @@ EMBED_QUERY_PARAMS_KEYS: Final[list[str]] = [
 PROTECTED_QUERY_PARAMS: Final[frozenset[str]] = frozenset(
     [EMBED_QUERY_PARAM, EMBED_OPTIONS_QUERY_PARAM]
 )
-_CLIENT_STATE_QUERY_STRING_MAX_LENGTH: Final[int] = 512 * 1024  # 512Ki characters
-_CLIENT_STATE_QUERY_STRING_MAX_FIELDS: Final[int] = 1000
+CLIENT_STATE_QUERY_STRING_MAX_LENGTH: Final[int] = 512 * 1024  # 512Ki characters
+CLIENT_STATE_QUERY_STRING_MAX_FIELDS: Final[int] = 1000
 
 
 def sanitize_query_string(query_string: str) -> str:
@@ -55,22 +55,22 @@ def sanitize_query_string(query_string: str) -> str:
     if not query_string:
         return ""
 
-    if len(query_string) > _CLIENT_STATE_QUERY_STRING_MAX_LENGTH:
+    if len(query_string) > CLIENT_STATE_QUERY_STRING_MAX_LENGTH:
         _LOGGER.warning(
             "Ignoring query string with %d characters because it exceeds the "
             "%d character limit.",
             len(query_string),
-            _CLIENT_STATE_QUERY_STRING_MAX_LENGTH,
+            CLIENT_STATE_QUERY_STRING_MAX_LENGTH,
         )
         return ""
 
     num_fields = query_string.count("&") + 1
-    if num_fields > _CLIENT_STATE_QUERY_STRING_MAX_FIELDS:
+    if num_fields > CLIENT_STATE_QUERY_STRING_MAX_FIELDS:
         _LOGGER.warning(
             "Ignoring query string with %d parameters because it exceeds the "
             "%d parameter limit.",
             num_fields,
-            _CLIENT_STATE_QUERY_STRING_MAX_FIELDS,
+            CLIENT_STATE_QUERY_STRING_MAX_FIELDS,
         )
         return ""
 
@@ -391,10 +391,10 @@ class QueryParams(MutableMapping[str, str]):
 
     def update(
         self,
-        other: Iterable[tuple[str, str | Iterable[str]]]
-        | SupportsKeysAndGetItem[str, str | Iterable[str]] = (),
+        other: Iterable[tuple[str, QueryParamValue]]
+        | SupportsKeysAndGetItem[str, QueryParamValue] = (),
         /,
-        **kwds: str,
+        **kwds: QueryParamValue,
     ) -> None:
         # This overrides the `update` provided by MutableMapping
         # to ensure only one one ForwardMsg is sent.
@@ -402,9 +402,9 @@ class QueryParams(MutableMapping[str, str]):
         # Consume dict-like objects into a list upfront to avoid iterating twice
         # (once for keys, once for values). This prevents potential issues if
         # `other` is modified during iteration.
-        other_as_list: list[tuple[str, str | Iterable[str]]]
+        other_as_list: list[tuple[str, QueryParamValue]]
         if hasattr(other, "keys") and hasattr(other, "__getitem__"):
-            other_dict = cast("SupportsKeysAndGetItem[str, str | Iterable[str]]", other)
+            other_dict = cast("SupportsKeysAndGetItem[str, QueryParamValue]", other)
             keys = list(other_dict.keys())
             other_as_list = [(k, other_dict[k]) for k in keys]
         else:
@@ -487,12 +487,30 @@ class QueryParams(MutableMapping[str, str]):
         _dict: Iterable[tuple[str, str | Iterable[str]]]
         | SupportsKeysAndGetItem[str, str | Iterable[str]],
     ) -> None:
+        # Widgets own their bound params, so keep those and replace only the rest.
+        self.replace_unbound(_dict)
+
+    def replace_unbound(
+        self,
+        _dict: Iterable[tuple[str, str | Iterable[str]]]
+        | SupportsKeysAndGetItem[str, str | Iterable[str]] = (),
+    ) -> None:
+        """Replace all unbound query params with the given ones.
+
+        Embed params and params bound to widgets are kept, matching
+        ``WidgetStateManager.filterParamsForPageChange`` in the frontend.
+        Setting a bound key raises, like ``update``. If the update fails for
+        any reason, the params stay unchanged.
+        """
         old_value = self._query_params.copy()
-        self.clear_with_no_forward_msg(preserve_embed=True)
+        self._query_params = {
+            key: value
+            for key, value in self._query_params.items()
+            if key.lower() in EMBED_QUERY_PARAMS_KEYS or self.is_bound(key)
+        }
         try:
             self.update(_dict)
-        except StreamlitAPIException:
-            # restore the original from before we made any changes.
+        except Exception:
             self._query_params = old_value
             raise
 
@@ -642,6 +660,14 @@ class QueryParams(MutableMapping[str, str]):
             The binding if found, None otherwise.
         """
         return self._bindings_by_widget.get(widget_id)
+
+    def widget_ids_bound_in(self, script_hash: str) -> frozenset[str]:
+        """Return the IDs of bound widgets registered by the given script."""
+        return frozenset(
+            widget_id
+            for widget_id, binding in self._bindings_by_widget.items()
+            if binding.script_hash == script_hash
+        )
 
     def has_param(self, param_key: str) -> bool:
         """Return whether a query parameter currently exists."""

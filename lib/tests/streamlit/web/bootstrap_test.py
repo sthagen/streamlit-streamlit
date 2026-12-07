@@ -18,16 +18,22 @@ import asyncio
 import os
 import os.path
 import sys
+import threading
 import types
+from contextlib import contextmanager
 from io import StringIO
+from typing import Any
 from unittest import IsolatedAsyncioTestCase, TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
 
 import pytest
+from starlette.middleware.sessions import SessionMiddleware
 
 from streamlit import config
 from streamlit.runtime.runtime import Runtime
+from streamlit.runtime.secrets import Secrets
 from streamlit.web import bootstrap
+from streamlit.web.server.starlette.starlette_app import create_streamlit_middleware
 from tests import testutil
 from tests.testutil import patch_config_options
 
@@ -370,8 +376,9 @@ class BootstrapPrintTest(IsolatedAsyncioTestCase):
         assert not re.search(r"(?<!Local )(?<!Network )URL:", out)
 
     @patch("streamlit.web.bootstrap.asyncio.get_running_loop", Mock())
-    @patch("streamlit.web.bootstrap.secrets.load_if_toml_exists", Mock())
+    @patch.object(Secrets, "_parse", Mock())
     @patch("streamlit.web.bootstrap._maybe_print_skills_recommendation", Mock())
+    @patch("streamlit.web.bootstrap._update_global_skills_in_background", Mock())
     @patch("streamlit.web.bootstrap._maybe_print_static_folder_warning")
     def test_maybe_print_static_folder_warning_called_once_on_server_start(
         self, mock_maybe_print_static_folder_warning
@@ -495,7 +502,8 @@ class BootstrapPrintTest(IsolatedAsyncioTestCase):
     @patch("streamlit.web.bootstrap.asyncio.get_running_loop", Mock())
     @patch("streamlit.web.bootstrap._maybe_print_static_folder_warning", Mock())
     @patch("streamlit.web.bootstrap._maybe_print_skills_recommendation", Mock())
-    @patch("streamlit.web.bootstrap.secrets.load_if_toml_exists")
+    @patch("streamlit.web.bootstrap._update_global_skills_in_background", Mock())
+    @patch.object(Secrets, "_parse")
     def test_load_secrets(self, mock_load_secrets):
         """We should load secrets.toml on startup."""
         bootstrap._on_server_start(Mock())
@@ -504,8 +512,9 @@ class BootstrapPrintTest(IsolatedAsyncioTestCase):
     @patch("streamlit.web.bootstrap.asyncio.get_running_loop", Mock())
     @patch("streamlit.web.bootstrap._maybe_print_static_folder_warning", Mock())
     @patch("streamlit.web.bootstrap._maybe_print_skills_recommendation", Mock())
+    @patch("streamlit.web.bootstrap._update_global_skills_in_background", Mock())
     @patch("streamlit.web.bootstrap._LOGGER.exception")
-    @patch("streamlit.web.bootstrap.secrets.load_if_toml_exists")
+    @patch.object(Secrets, "_parse")
     def test_log_secret_load_error(self, mock_load_secrets, mock_log_exception):
         """If secrets throws an error on startup, we catch and log it."""
         mock_exception = Exception("Secrets exploded!")
@@ -542,6 +551,122 @@ class BootstrapPrintTest(IsolatedAsyncioTestCase):
                 "server.port": 8502,
             },
         )
+
+
+class BootstrapSecretsLoadTest(TestCase):
+    """Eager secrets loading in ``prepare_streamlit_environment``."""
+
+    MOCK_SECRETS_PATH = "/mock/secrets.toml"
+
+    def setUp(self) -> None:
+        self._prev_environ = dict(os.environ)
+        self.secrets = Secrets()
+
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self._prev_environ)
+
+    @contextmanager
+    def _secrets_patches(self, contents: str | None):
+        """Patch startup so ``contents`` is the secrets file. ``None`` means the file is absent."""
+        open_patch = (
+            patch("builtins.open", mock_open(read_data=contents))
+            if contents is not None
+            else patch("builtins.open", side_effect=FileNotFoundError())
+        )
+        with (
+            patch.object(bootstrap, "secrets", self.secrets),
+            patch(
+                "streamlit.web.server.server_util.secrets_singleton",
+                self.secrets,
+            ),
+            patch_config_options(
+                {
+                    "secrets.files": [self.MOCK_SECRETS_PATH],
+                    "server.cookieSecret": "from-config",
+                }
+            ),
+            patch("streamlit.watcher.path_watcher.watch_file"),
+            patch.object(bootstrap, "_initialize_mimetypes"),
+            patch.object(bootstrap, "_fix_pydeck_mapbox_api_warning"),
+            patch.object(bootstrap, "_maybe_print_static_folder_warning"),
+            open_patch,
+        ):
+            yield
+
+    def _prepare_with_secrets_file(self, contents: str | None) -> None:
+        with self._secrets_patches(contents):
+            bootstrap.prepare_streamlit_environment("app.py")
+
+    def test_absent_secrets_file_is_non_fatal(self) -> None:
+        """Missing secrets.toml must not log an error or prevent startup."""
+        with patch.object(bootstrap._LOGGER, "exception") as mock_log:
+            self._prepare_with_secrets_file(contents=None)
+        mock_log.assert_not_called()
+        assert os.environ.get("SMTP_PASSWORD") is None
+
+    def test_malformed_secrets_toml_logs_and_continues(self) -> None:
+        """Malformed TOML logs once and does not abort ``prepare_streamlit_environment``."""
+        with self.assertLogs(bootstrap._LOGGER, level="ERROR") as logs:
+            self._prepare_with_secrets_file(
+                'SMTP_PASSWORD = "synthetic-secret-value"\nSMTP_PORT = ---\n'
+            )
+
+        assert len(logs.records) == 1
+        record = logs.records[0]
+        assert "Failed to load secrets:" in record.getMessage()
+        assert "Error parsing secrets file" in record.getMessage()
+
+    def test_malformed_secrets_do_not_abort_middleware_construction(self) -> None:
+        """Malformed secrets.toml uses the config cookie secret, then startup logs the parse error."""
+
+        malformed = 'SMTP_PASSWORD = "synthetic-secret-value"\nSMTP_PORT = ---\n'
+        with self._secrets_patches(malformed):
+            middleware_list = create_streamlit_middleware()
+            session_middleware = next(
+                mw for mw in middleware_list if mw.cls is SessionMiddleware
+            )
+            assert session_middleware.kwargs["secret_key"] == "from-config"
+
+            with self.assertLogs(bootstrap._LOGGER, level="ERROR") as logs:
+                bootstrap.prepare_streamlit_environment("app.py")
+
+        assert len(logs.records) == 1
+        record = logs.records[0]
+        assert "Failed to load secrets:" in record.getMessage()
+        assert "Error parsing secrets file" in record.getMessage()
+
+    def test_valid_top_level_secrets_are_promoted_to_environ(self) -> None:
+        """Valid scalar secrets are still copied into ``os.environ`` at startup."""
+        with patch.object(bootstrap._LOGGER, "exception") as mock_log:
+            self._prepare_with_secrets_file(
+                'SMTP_PASSWORD = "synthetic-secret-value"\nSMTP_PORT = 587\n'
+            )
+        mock_log.assert_not_called()
+        assert os.environ["SMTP_PASSWORD"] == "synthetic-secret-value"
+        assert os.environ["SMTP_PORT"] == "587"
+
+
+def test_prepare_streamlit_environment_rejects_invalid_env_var(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Startup fails with the `streamlit run` message for an invalid env var."""
+    monkeypatch.setenv("STREAMLIT_SERVER_MAX_UPLOAD_SIZE", "abc")
+
+    with (
+        patch.object(bootstrap, "_initialize_mimetypes") as initialize_mimetypes,
+        pytest.raises(
+            RuntimeError,
+            match=(
+                r"Invalid value for '--server\.maxUploadSize' "
+                r"\(env var: 'STREAMLIT_SERVER_MAX_UPLOAD_SIZE'\): "
+                r".*not a valid integer"
+            ),
+        ),
+    ):
+        bootstrap.prepare_streamlit_environment("app.py")
+
+    initialize_mimetypes.assert_not_called()
 
 
 class BootstrapRunTest(IsolatedAsyncioTestCase):
@@ -704,6 +829,7 @@ class BootstrapUvloopTest(TestCase):
 class BootstrapAsgiTest(IsolatedAsyncioTestCase):
     """Test bootstrap functions for ASGI app mode."""
 
+    @patch("streamlit.web.bootstrap._update_global_skills_in_background", Mock())
     @patch("streamlit.web.bootstrap.report_watchdog_availability")
     @patch("streamlit.web.bootstrap._install_config_watchers")
     @patch("streamlit.web.bootstrap._fix_sys_argv")
@@ -859,6 +985,7 @@ class BootstrapPydeckMapboxTest(TestCase):
 @patch("streamlit.web.bootstrap.prepare_streamlit_environment", Mock())
 @patch("streamlit.web.bootstrap._print_url", Mock())
 @patch("streamlit.web.bootstrap._maybe_print_skills_recommendation", Mock())
+@patch("streamlit.web.bootstrap._update_global_skills_in_background", Mock())
 @patch("streamlit.web.bootstrap.cli_util.open_browser")
 class BootstrapOnServerStartBrowserTest(IsolatedAsyncioTestCase):
     """Tests for the maybe_open_browser path inside _on_server_start."""
@@ -981,3 +1108,94 @@ class BootstrapPrintUrlSpecificAddressTest(IsolatedAsyncioTestCase):
         # Should not also show the localhost/network URLs.
         assert "Local URL" not in out
         assert "Network URL" not in out
+
+
+@patch("streamlit.web.bootstrap.asyncio.get_running_loop", Mock())
+@patch("streamlit.web.bootstrap.prepare_streamlit_environment", Mock())
+@patch("streamlit.web.bootstrap._print_url", Mock())
+@patch("streamlit.web.bootstrap._maybe_print_skills_recommendation", Mock())
+@patch("streamlit.web.bootstrap._update_global_skills_in_background")
+def test_on_server_start_updates_global_skills(mock_update: Mock) -> None:
+    """Starting the server kicks off the background global skills update."""
+    bootstrap._on_server_start(Mock())
+
+    mock_update.assert_called_once_with()
+
+
+@patch("streamlit.web.bootstrap.report_watchdog_availability", Mock())
+@patch("streamlit.web.bootstrap._install_config_watchers", Mock())
+@patch("streamlit.web.bootstrap._fix_sys_argv", Mock())
+@patch("streamlit.web.bootstrap._fix_sys_path", Mock())
+@patch("streamlit.web.bootstrap._update_global_skills_in_background")
+def test_asgi_app_run_context_updates_global_skills(mock_update: Mock) -> None:
+    """Launching an st.App from the CLI also kicks off the global skills update."""
+    with patch.object(config, "_server_mode", None):
+        bootstrap._prepare_asgi_app_run_context("/path/to/main.py", [], {})
+
+    mock_update.assert_called_once_with()
+
+
+@patch_config_options({"server.headless": False})
+def test_global_skills_update_runs_in_a_daemon_thread() -> None:
+    """The update runs in a daemon thread, so it neither delays startup nor
+    blocks the process from exiting.
+    """
+    threads: list[threading.Thread] = []
+    real_thread = threading.Thread
+
+    def make_thread(*args: Any, **kwargs: Any) -> threading.Thread:
+        thread = real_thread(*args, **kwargs)
+        threads.append(thread)
+        return thread
+
+    with (
+        patch("streamlit.web.skills.update_global_skills") as mock_update,
+        patch.object(bootstrap.threading, "Thread", side_effect=make_thread),
+    ):
+        bootstrap._update_global_skills_in_background()
+        assert len(threads) == 1
+        threads[0].join(timeout=10)
+
+    assert threads[0].daemon
+    mock_update.assert_called_once_with()
+
+
+@patch_config_options({"server.headless": True})
+def test_headless_start_skips_global_skills_update() -> None:
+    """Headless starts, such as deployments and CI, never start the update."""
+    with patch.object(bootstrap.threading, "Thread") as mock_thread:
+        bootstrap._update_global_skills_in_background()
+
+    mock_thread.assert_not_called()
+
+
+@patch_config_options({"server.headless": False})
+def test_global_skills_update_errors_never_escape() -> None:
+    """Neither a failing update nor a thread that cannot start reaches the caller
+    or the thread exception hook.
+    """
+    with (
+        patch(
+            "streamlit.web.skills.update_global_skills",
+            side_effect=RuntimeError("boom"),
+        ),
+        patch.object(threading, "excepthook") as mock_excepthook,
+    ):
+        bootstrap._update_global_skills_in_background()
+        for thread in threading.enumerate():
+            if thread.name == "GlobalSkillsUpdate":
+                thread.join(timeout=10)
+
+    mock_excepthook.assert_not_called()
+
+    with (
+        patch.object(
+            bootstrap.threading, "Thread", side_effect=RuntimeError("can't start")
+        ),
+        patch.object(bootstrap, "_LOGGER") as mock_logger,
+    ):
+        bootstrap._update_global_skills_in_background()
+
+    mock_logger.debug.assert_called_once_with(
+        "Could not start the global skills update", exc_info=True
+    )

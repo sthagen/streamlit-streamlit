@@ -186,6 +186,14 @@ def create_streamlit_routes(runtime: Runtime) -> list[BaseRoute]:
     # Add auth routes:
     routes.extend(create_auth_routes(base_url))
 
+    # Add the agent API routes, both of which answer even when the API is off.
+    # Imported here to keep the agent API's modules out of `import streamlit`.
+    from streamlit.web.server.starlette.starlette_agent_routes import (
+        create_agent_routes,
+    )
+
+    routes.extend(create_agent_routes(runtime, base_url))
+
     # Add app static routes if enabled:
     if config.get_option("server.enableStaticServing"):
         # TODO(lukasmasuch): Expose main_script_path as property on runtime class
@@ -579,12 +587,22 @@ class App:
         if __name__ == "__main__":
             app.run()
         """
+        import click
+
         from streamlit import config as streamlit_config
         from streamlit import runtime
         from streamlit.web import bootstrap
         from streamlit.web.server.starlette.starlette_server import UvicornRunner
 
         config_overrides = _validate_run_config(config)
+
+        # Fail like `streamlit run` does when an environment variable for a
+        # config option has an invalid value.
+        try:
+            streamlit_config._validate_env_vars(config_overrides)
+        except click.ClickException as exc:
+            exc.show()
+            raise SystemExit(exc.exit_code) from None
 
         if runtime.exists():
             raise StreamlitAPIException(
@@ -621,6 +639,11 @@ class App:
             self._resolved_script_path = self._resolve_script_path()
 
         bootstrap.load_config_options(config_overrides)
+        from streamlit.runtime.caching.global_cache_budget import (
+            reconfigure_global_cache_budget_from_config,
+        )
+
+        reconfigure_global_cache_budget_from_config()
         bootstrap._prepare_asgi_app_run_context(
             launcher_path,
             script_args,

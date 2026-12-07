@@ -19,10 +19,11 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import threading
 import time
 import unittest
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import pytest
 from parameterized import parameterized
@@ -34,6 +35,9 @@ from streamlit.elements.exception import _GENERIC_UNCAUGHT_EXCEPTION_TEXT
 from streamlit.proto.ClientState_pb2 import ClientState
 from streamlit.proto.WidgetStates_pb2 import WidgetState, WidgetStates
 from streamlit.runtime import Runtime
+from streamlit.runtime.caching.storage.dummy_cache_storage import (
+    MemoryCacheStorageManager,
+)
 from streamlit.runtime.forward_msg_queue import ForwardMsgQueue
 from streamlit.runtime.fragment import (
     MemoryFragmentStorage,
@@ -47,6 +51,7 @@ from streamlit.runtime.parallel_coordinator import ParallelFragmentCoordinator
 from streamlit.runtime.scriptrunner import (
     RerunData,
     RerunException,
+    RunDescriptor,
     ScriptRunner,
     ScriptRunnerEvent,
     StopException,
@@ -56,6 +61,7 @@ from streamlit.runtime.scriptrunner.script_cache import ScriptCache
 from streamlit.runtime.scriptrunner.script_runner import (
     _clean_problem_modules,
     _log_if_error,
+    _recording_parallel_fragment_wait,
 )
 from streamlit.runtime.scriptrunner_utils.script_requests import (
     ScriptRequest,
@@ -75,11 +81,21 @@ if TYPE_CHECKING:
     from streamlit.proto.Delta_pb2 import Delta
     from streamlit.proto.Element_pb2 import Element
     from streamlit.proto.ForwardMsg_pb2 import ForwardMsg
+    from streamlit.proto.PageProfile_pb2 import PageProfile
 
 text_utf = "complete! 👨‍🎤"
 text_utf2 = "complete2! 👨‍🎤"
 text_no_encoding = text_utf
 text_latin = "complete! ð\x9f\x91¨â\x80\x8dð\x9f\x8e¤"
+
+# Cache-waiter tests disable runner.postScriptGC because its gc.collect(2)
+# runs on the script thread after every execution (including between reruns)
+# and can outlast these tests' waits under coverage. This timeout is only
+# slack for a busy runner.
+_CACHE_WAITER_THREAD_TIMEOUT_SECS = 5
+# CPU clocks advance in steps of about 15.6 ms on Windows, so readings from
+# different clocks can differ by a step.
+_CPU_CLOCK_SLACK_US = 20_000
 
 
 def _create_widget(id: str, states: WidgetStates) -> WidgetState:
@@ -509,7 +525,10 @@ class ScriptRunnerTest(unittest.TestCase):
             ],
         )
         script_started_event_data = scriptrunner.event_data[0]
-        script_started_event_data["fragment_ids_this_run"] = ["my_fragment"]
+        assert script_started_event_data["fragment_ids_this_run"] == ["my_fragment"]
+        assert script_started_event_data["run_descriptor"].fragment_ids == (
+            "my_fragment",
+        )
 
         fragment.assert_called_once()
 
@@ -542,12 +561,14 @@ class ScriptRunnerTest(unittest.TestCase):
                 ScriptRunnerEvent.SHUTDOWN,
             ],
         )
+        expected_fragment_ids = ["my_fragment1", "my_fragment2", "my_fragment3"]
         script_started_event_data = scriptrunner.event_data[0]
-        script_started_event_data["fragment_ids_this_run"] = [
-            "my_fragment1",
-            "my_fragment2",
-            "my_fragment3",
-        ]
+        assert (
+            script_started_event_data["fragment_ids_this_run"] == expected_fragment_ids
+        )
+        assert script_started_event_data["run_descriptor"].fragment_ids == tuple(
+            expected_fragment_ids
+        )
 
         fragment.assert_has_calls([call(), call(), call()])
         Runtime._instance.media_file_mgr.clear_session_refs.assert_not_called()
@@ -590,6 +611,130 @@ class ScriptRunnerTest(unittest.TestCase):
         assert raised_exception["called"]
         fragment.assert_has_calls([call(), call()])
         Runtime._instance.media_file_mgr.clear_session_refs.assert_not_called()
+
+    def test_run_descriptor_uses_ordered_fragment_ids(self):
+        """SCRIPT_STARTED's run descriptor lists fragments in execution order."""
+        scriptrunner = TestScriptRunner(
+            "good_script.py", RerunData(fragment_id_queue=["inner", "outer"])
+        )
+        scriptrunner._fragment_storage.register(
+            "outer", MagicMock(), parent_fragment_id=None
+        )
+        scriptrunner._fragment_storage.register(
+            "inner", MagicMock(), parent_fragment_id="outer"
+        )
+
+        scriptrunner.start()
+        scriptrunner.join()
+
+        assert scriptrunner.events[0] == ScriptRunnerEvent.SCRIPT_STARTED
+        script_started_event_data = scriptrunner.event_data[0]
+        assert script_started_event_data["fragment_ids_this_run"] == ["outer", "inner"]
+        run_descriptor = script_started_event_data["run_descriptor"]
+        assert isinstance(run_descriptor, RunDescriptor)
+        assert run_descriptor.fragment_ids == ("outer", "inner")
+        assert run_descriptor.script_run_id
+
+    def test_full_app_run_descriptor_has_no_fragment_ids(self):
+        """A full-app run's descriptor has no fragment IDs."""
+        scriptrunner = TestScriptRunner("good_script.py")
+        scriptrunner.request_rerun(RerunData())
+        scriptrunner.start()
+        scriptrunner.join()
+
+        assert scriptrunner.events[0] == ScriptRunnerEvent.SCRIPT_STARTED
+        script_started_event_data = scriptrunner.event_data[0]
+        assert script_started_event_data["fragment_ids_this_run"] is None
+        assert script_started_event_data["run_descriptor"].fragment_ids == ()
+
+    def test_each_run_gets_a_new_run_descriptor(self):
+        """Every rerun loop iteration sends a distinct run descriptor."""
+        scriptrunner = TestScriptRunner("rerun_once_then_finish.py")
+        scriptrunner.request_rerun(RerunData())
+        scriptrunner.start()
+        scriptrunner.join()
+
+        self._assert_no_exceptions(scriptrunner)
+        run_descriptors = [
+            data["run_descriptor"]
+            for event, data in zip(
+                scriptrunner.events, scriptrunner.event_data, strict=True
+            )
+            if event == ScriptRunnerEvent.SCRIPT_STARTED
+        ]
+        assert len(run_descriptors) == 2
+        assert run_descriptors[0].script_run_id != run_descriptors[1].script_run_id
+
+    @parameterized.expand(
+        [
+            (
+                "success",
+                "good_script.py",
+                None,
+                [ScriptRunnerEvent.SCRIPT_STOPPED_WITH_SUCCESS],
+            ),
+            (
+                "fragment_success",
+                "good_script.py",
+                ["my_fragment"],
+                [ScriptRunnerEvent.FRAGMENT_STOPPED_WITH_SUCCESS],
+            ),
+            (
+                "stopped_for_rerun",
+                "rerun_once_then_finish.py",
+                None,
+                [
+                    ScriptRunnerEvent.SCRIPT_STOPPED_FOR_RERUN,
+                    ScriptRunnerEvent.SCRIPT_STOPPED_WITH_SUCCESS,
+                ],
+            ),
+            (
+                "compile_error",
+                "compile_error.py.txt",
+                None,
+                [ScriptRunnerEvent.SCRIPT_STOPPED_WITH_COMPILE_ERROR],
+            ),
+        ]
+    )
+    @patch("streamlit.runtime.scriptrunner.script_runner._LOGGER.exception")
+    def test_finish_event_carries_its_runs_descriptor(
+        self,
+        _name: str,
+        script_name: str,
+        fragment_id_queue: list[str] | None,
+        expected_finish_events: list[ScriptRunnerEvent],
+        _patched_logger_exception: MagicMock,
+    ):
+        """Each finish event sends the descriptor of the run's SCRIPT_STARTED."""
+        scriptrunner = TestScriptRunner(
+            script_name, RerunData(fragment_id_queue=fragment_id_queue or [])
+        )
+        if fragment_id_queue:
+            for fragment_id in fragment_id_queue:
+                scriptrunner._fragment_storage.register(fragment_id, MagicMock())
+        scriptrunner.start()
+        scriptrunner.join()
+
+        self._assert_no_exceptions(scriptrunner)
+        finish_events: list[ScriptRunnerEvent] = []
+        current_run_descriptor: RunDescriptor | None = None
+        for event, data in zip(
+            scriptrunner.events, scriptrunner.event_data, strict=True
+        ):
+            if event == ScriptRunnerEvent.SCRIPT_STARTED:
+                current_run_descriptor = data["run_descriptor"]
+            elif event in {
+                ScriptRunnerEvent.SCRIPT_STOPPED_WITH_SUCCESS,
+                ScriptRunnerEvent.FRAGMENT_STOPPED_WITH_SUCCESS,
+                ScriptRunnerEvent.SCRIPT_STOPPED_FOR_RERUN,
+                ScriptRunnerEvent.SCRIPT_STOPPED_WITH_COMPILE_ERROR,
+            }:
+                assert current_run_descriptor is not None
+                assert data["run_descriptor"] is current_run_descriptor
+                finish_events.append(event)
+                current_run_descriptor = None
+
+        assert finish_events == expected_finish_events
 
     @parameterized.expand(
         [
@@ -1284,6 +1429,161 @@ class ScriptRunnerTest(unittest.TestCase):
             assert call_kwargs["uncaught_exception"] == "AttributeError"
 
     @parameterized.expand([(True,), (False,)])
+    @patch("streamlit.runtime.scriptrunner.script_runner.create_page_profile_message")
+    def test_server_uptime_is_read_only_when_gathering_usage_stats(
+        self,
+        gather_usage_stats: bool,
+        patched_create_page_profile_message: MagicMock,
+    ):
+        """The run reads the server uptime only when it sends a page profile."""
+        uptime_seconds = PropertyMock(return_value=42)
+        # Runtime._instance is a MagicMock here, and a PropertyMock only records
+        # reads when it is set on the class.
+        with (
+            patch.object(
+                type(Runtime._instance),
+                "uptime_seconds",
+                new=uptime_seconds,
+                create=True,
+            ),
+            testutil.patch_config_options(
+                {"browser.gatherUsageStats": gather_usage_stats}
+            ),
+        ):
+            scriptrunner = TestScriptRunner("good_script.py")
+            scriptrunner.request_rerun(RerunData())
+            scriptrunner.start()
+            scriptrunner.join()
+
+        if gather_usage_stats:
+            uptime_seconds.assert_called_once()
+            call_kwargs = patched_create_page_profile_message.call_args.kwargs
+            assert call_kwargs["server_uptime_seconds"] == 42
+        else:
+            uptime_seconds.assert_not_called()
+            patched_create_page_profile_message.assert_not_called()
+
+    def _run_and_get_page_profile(self, script_name: str) -> PageProfile:
+        """Run the script with usage stats on and return its page profile."""
+        with testutil.patch_config_options({"browser.gatherUsageStats": True}):
+            scriptrunner = TestScriptRunner(script_name)
+            scriptrunner.request_rerun(RerunData())
+            scriptrunner.start()
+            scriptrunner.join()
+
+        self._assert_no_exceptions(scriptrunner)
+        (page_profile,) = (
+            msg.page_profile
+            for msg in scriptrunner.forward_msgs()
+            if msg.HasField("page_profile")
+        )
+        return page_profile
+
+    def test_cpu_bound_script_reports_script_cpu_time(self) -> None:
+        """A busy loop's CPU time counts toward the script and the process."""
+        profile = self._run_and_get_page_profile("cpu_busy_loop.py")
+        script_wall_time = profile.exec_time - profile.prep_time
+
+        assert profile.script_cpu_time >= 200_000
+        # A thread can't use more CPU time than the wall-clock time it ran for.
+        assert profile.script_cpu_time <= script_wall_time + _CPU_CLOCK_SLACK_US
+        assert profile.process_cpu_time >= profile.script_cpu_time - _CPU_CLOCK_SLACK_US
+        assert profile.command_cpu_time == 0
+        assert profile.HasField("parallel_fragment_cpu_time")
+        assert profile.parallel_fragment_cpu_time == 0
+
+    def test_command_cpu_time_is_separate_from_user_code(self) -> None:
+        """CPU time inside a listed command counts as command CPU time, so
+        user code CPU time (script minus command) leaves it out.
+        """
+        profile = self._run_and_get_page_profile("cpu_in_command.py")
+
+        assert [command.name for command in profile.commands] == [
+            "external:__main__:burn_cpu"
+        ]
+        assert profile.command_cpu_time >= 200_000
+        assert profile.script_cpu_time >= profile.command_cpu_time
+        assert profile.script_cpu_time - profile.command_cpu_time < 50_000
+
+    def test_attached_thread_cpu_time_is_only_in_process_cpu_time(self) -> None:
+        """A listed command on an attached thread isn't in command_cpu_time,
+        because its thread's CPU time isn't in script_cpu_time either. The
+        script thread, which only waits for it, reports almost no CPU time.
+        """
+        profile = self._run_and_get_page_profile("cpu_in_attached_thread.py")
+
+        assert [command.name for command in profile.commands] == [
+            "external:__main__:burn_cpu"
+        ]
+        assert profile.commands[0].time >= 200_000
+        assert profile.HasField("command_cpu_time")
+        assert profile.command_cpu_time == 0
+        assert profile.script_cpu_time < 50_000
+        assert profile.process_cpu_time >= 200_000 - _CPU_CLOCK_SLACK_US
+
+    def test_parallel_fragment_cpu_time_is_reported_per_run(self) -> None:
+        """Each parallel fragment run reports its worker's CPU time, including a
+        nested fragment it runs inline, and the runs add up to
+        parallel_fragment_cpu_time, which the script thread leaves out.
+        """
+        profile = self._run_and_get_page_profile("cpu_parallel_fragments.py")
+        runs = profile.parallel_fragment_usage.runs
+
+        assert len(runs) == 2
+        for run in runs:
+            assert run.cpu_time >= 100_000
+            assert run.cpu_time <= run.exec_time + _CPU_CLOCK_SLACK_US
+        # Each run rounds down to whole microseconds on its own.
+        assert sum(run.cpu_time for run in runs) == pytest.approx(
+            profile.parallel_fragment_cpu_time, abs=len(runs)
+        )
+        assert profile.script_cpu_time < 50_000
+        assert (
+            profile.process_cpu_time
+            >= profile.script_cpu_time
+            + profile.parallel_fragment_cpu_time
+            - _CPU_CLOCK_SLACK_US
+        )
+
+    @patch("streamlit.runtime.scriptrunner_utils.run_stats._thread_cpu_clock")
+    def test_cpu_clocks_are_not_read_without_usage_stats(
+        self, patched_thread_cpu_clock: MagicMock
+    ) -> None:
+        """With usage stats off, neither the script thread nor parallel
+        fragment workers read the CPU clock.
+        """
+        with testutil.patch_config_options({"browser.gatherUsageStats": False}):
+            scriptrunner = TestScriptRunner("cpu_parallel_fragments.py")
+            scriptrunner.request_rerun(RerunData())
+            scriptrunner.start()
+            scriptrunner.join()
+
+        self._assert_no_exceptions(scriptrunner)
+        patched_thread_cpu_clock.assert_not_called()
+
+    @parameterized.expand([(True,), (False,)])
+    @patch(
+        "streamlit.runtime.scriptrunner.script_runner.query_telemetry.install_hooks_for_run"
+    )
+    def test_query_hooks_are_installed_only_when_gathering_usage_stats(
+        self,
+        gather_usage_stats: bool,
+        patched_install_hooks_for_run: MagicMock,
+    ):
+        """Each run that sends a page profile installs the query hooks for the
+        libraries the app has imported.
+        """
+        with testutil.patch_config_options(
+            {"browser.gatherUsageStats": gather_usage_stats}
+        ):
+            scriptrunner = TestScriptRunner("good_script.py")
+            scriptrunner.request_rerun(RerunData())
+            scriptrunner.start()
+            scriptrunner.join()
+
+        assert patched_install_hooks_for_run.call_count == int(gather_usage_stats)
+
+    @parameterized.expand([(True,), (False,)])
     @patch("streamlit.runtime.runtime.Runtime.exists", MagicMock(return_value=True))
     def test_runtime_error(self, show_error_details: bool):
         """Tests that we correctly handle scripts with runtime errors."""
@@ -1560,6 +1860,7 @@ class ScriptRunnerTest(unittest.TestCase):
             _finished_run_ctx(has_script_started=False),
             ScriptRunnerEvent.SCRIPT_STOPPED_WITH_SUCCESS,
             premature_stop=False,
+            run_descriptor=RunDescriptor.create(),
         )
 
         Runtime._instance.media_file_mgr.remove_orphaned_files.assert_not_called()
@@ -1578,6 +1879,7 @@ class ScriptRunnerTest(unittest.TestCase):
             _finished_run_ctx(has_script_started=True),
             ScriptRunnerEvent.SCRIPT_STOPPED_WITH_SUCCESS,
             premature_stop=False,
+            run_descriptor=RunDescriptor.create(),
         )
 
         Runtime._instance.media_file_mgr.remove_orphaned_files.assert_called_once()
@@ -1599,6 +1901,7 @@ class ScriptRunnerTest(unittest.TestCase):
                 _finished_run_ctx(has_script_started=True),
                 ScriptRunnerEvent.SCRIPT_STOPPED_WITH_SUCCESS,
                 premature_stop=False,
+                run_descriptor=RunDescriptor.create(),
             )
 
         mock_get_instance.assert_not_called()
@@ -1617,6 +1920,7 @@ class ScriptRunnerTest(unittest.TestCase):
                 _finished_run_ctx(has_script_started=True),
                 ScriptRunnerEvent.SCRIPT_STOPPED_FOR_RERUN,
                 premature_stop=False,
+                run_descriptor=RunDescriptor.create(),
             )
 
         mock_on_script_finished.assert_called_once()
@@ -1642,6 +1946,7 @@ class ScriptRunnerTest(unittest.TestCase):
                 _finished_run_ctx(has_script_started=True),
                 event,
                 premature_stop=False,
+                run_descriptor=RunDescriptor.create(),
             )
 
         mock_on_script_finished.assert_called_once()
@@ -1825,6 +2130,155 @@ class ScriptRunnerTest(unittest.TestCase):
 
         self._assert_no_exceptions(scriptrunner)
         assert len(join_calls) == 1
+
+    @testutil.patch_config_options({"browser.gatherUsageStats": True})
+    def test_page_profile_reports_each_parallel_fragment(self) -> None:
+        """Each parallel fragment run reports its own times, which are also in
+        the run's commands and cache usage.
+        """
+        st.cache_resource.clear()
+        scriptrunner = TestScriptRunner("parallel_fragment_usage.py")
+        scriptrunner.request_rerun(RerunData())
+        scriptrunner.start()
+        scriptrunner.join()
+
+        self._assert_no_exceptions(scriptrunner)
+        (page_profile,) = (
+            msg.page_profile
+            for msg in scriptrunner.forward_msgs()
+            if msg.HasField("page_profile")
+        )
+        usage = page_profile.parallel_fragment_usage
+        assert usage.run_count == 2
+        assert not usage.HasField("overflow")
+        slow, fast = sorted(usage.runs, key=lambda run: -run.cache_time)
+
+        # The slow fragment computes the cached value for 0.1s, then sleeps 0.1s.
+        assert slow.cache_time >= 100_000
+        assert slow.exec_time >= 200_000
+        assert fast.cache_time == 0
+        for run in (slow, fast):
+            assert 0 < run.command_time <= run.exec_time
+            assert 0 <= run.start_time <= page_profile.exec_time
+        # The main script ends long before the slow fragment.
+        assert usage.wait_time >= 100_000
+        assert slow.start_time + slow.exec_time <= page_profile.exec_time
+
+        assert usage.cache_usage.cache_resource.misses == 1
+        assert page_profile.cache_usage.cache_resource.misses == 1
+        assert sum(command.time for command in page_profile.commands) >= (
+            slow.command_time + fast.command_time
+        )
+
+    @testutil.patch_config_options({"browser.gatherUsageStats": True})
+    def test_page_profile_wait_time_includes_drain_after_early_stop(self) -> None:
+        """When the script stops early, the time spent draining running
+        parallel fragments counts as wait time.
+        """
+        scriptrunner = TestScriptRunner("parallel_fragment_stop.py")
+        scriptrunner.request_rerun(RerunData())
+        scriptrunner.start()
+        scriptrunner.join()
+
+        self._assert_no_exceptions(scriptrunner)
+        (page_profile,) = (
+            msg.page_profile
+            for msg in scriptrunner.forward_msgs()
+            if msg.HasField("page_profile")
+        )
+        usage = page_profile.parallel_fragment_usage
+        assert usage.run_count == 1
+        # st.stop() runs right after dispatch, so the drain waits for most of the
+        # fragment's 0.2s sleep.
+        assert usage.wait_time >= 100_000
+        assert usage.wait_time <= page_profile.exec_time
+
+    def _start_cache_compute_owner_and_create_waiter(
+        self,
+    ) -> tuple[TestScriptRunner, TestScriptRunner, threading.Event, threading.Event]:
+        st.cache_data.clear()
+        Runtime.instance().cache_storage_manager = MemoryCacheStorageManager()
+        owner_compute_started = threading.Event()
+        release_compute = threading.Event()
+        waiter_call_started = threading.Event()
+        owner = TestScriptRunner("cancellable_cache_wait.py")
+        waiter = TestScriptRunner("cancellable_cache_wait.py")
+        owner._session_state["compute_started"] = owner_compute_started
+        owner._session_state["release_compute"] = release_compute
+        owner._session_state["cache_call_started"] = threading.Event()
+        waiter._session_state["compute_started"] = threading.Event()
+        waiter._session_state["release_compute"] = release_compute
+        waiter._session_state["cache_call_started"] = waiter_call_started
+
+        owner.start()
+        try:
+            assert owner_compute_started.wait(timeout=1)
+        except BaseException:
+            release_compute.set()
+            if owner._script_thread is not None:
+                owner._script_thread.join(timeout=_CACHE_WAITER_THREAD_TIMEOUT_SECS)
+            raise
+        return owner, waiter, release_compute, waiter_call_started
+
+    @testutil.patch_config_options({"runner.postScriptGC": False})
+    def test_stop_ends_cache_waiter_while_owner_keeps_computing(self):
+        """Stopping a cache waiter does not interrupt the compute owner."""
+        owner, waiter, release_compute, waiter_call_started = (
+            self._start_cache_compute_owner_and_create_waiter()
+        )
+
+        try:
+            waiter.start()
+            assert waiter_call_started.wait(timeout=1)
+
+            waiter.request_stop()
+            assert waiter._script_thread is not None
+            waiter._script_thread.join(timeout=_CACHE_WAITER_THREAD_TIMEOUT_SECS)
+            assert not waiter._script_thread.is_alive()
+            assert not release_compute.is_set()
+        finally:
+            release_compute.set()
+            if owner._script_thread is not None:
+                owner._script_thread.join(timeout=_CACHE_WAITER_THREAD_TIMEOUT_SECS)
+            if waiter._script_thread is not None:
+                waiter._script_thread.join(timeout=_CACHE_WAITER_THREAD_TIMEOUT_SECS)
+
+        assert owner._script_thread is not None
+        assert not owner._script_thread.is_alive()
+        self._assert_no_exceptions(owner)
+        self._assert_no_exceptions(waiter)
+
+    @testutil.patch_config_options({"runner.postScriptGC": False})
+    def test_rerun_restarts_cache_waiter_before_owner_finishes(self):
+        """A slow rerun restarts a cache waiter before the owner finishes."""
+        owner, waiter, release_compute, waiter_call_started = (
+            self._start_cache_compute_owner_and_create_waiter()
+        )
+
+        try:
+            waiter.start()
+            assert waiter_call_started.wait(timeout=1)
+            waiter_call_started.clear()
+
+            # This is the request path used when runner.fastReruns is false.
+            waiter.request_rerun(RerunData())
+            assert waiter_call_started.wait(timeout=1)
+            assert waiter.events.count(ScriptRunnerEvent.SCRIPT_STARTED) == 2
+            assert not release_compute.is_set()
+        finally:
+            release_compute.set()
+            if owner._script_thread is not None:
+                owner._script_thread.join(timeout=_CACHE_WAITER_THREAD_TIMEOUT_SECS)
+            if waiter._script_thread is not None:
+                waiter._script_thread.join(timeout=_CACHE_WAITER_THREAD_TIMEOUT_SECS)
+
+        assert owner._script_thread is not None
+        assert waiter._script_thread is not None
+        assert not owner._script_thread.is_alive()
+        assert not waiter._script_thread.is_alive()
+        self._assert_no_exceptions(owner)
+        self._assert_no_exceptions(waiter)
+        self._assert_text_deltas(waiter, ["cached value"])
 
     def test_parallel_coordinator_drain_on_rerun_exception(self):
         """When ``exec()`` raises RerunException (e.g. user code calls
@@ -2347,3 +2801,22 @@ def test_log_if_error_logs_exception_and_does_not_raise() -> None:
         _log_if_error(raises)
 
     mock_logger.warning.assert_called_once()
+
+
+def test_parallel_fragment_wait_errors_dont_replace_the_scripts_exception() -> None:
+    """A failure while recording the fragment wait never replaces the exception
+    the wait block is re-raising, and never raises on its own.
+    """
+    ctx = MagicMock()
+    ctx.gather_usage_stats = True
+    ctx.shared.parallel_fragments.add_wait_time.side_effect = RuntimeError("bug")
+
+    with _recording_parallel_fragment_wait(ctx):
+        pass
+    with (
+        pytest.raises(StopException),
+        _recording_parallel_fragment_wait(ctx),
+    ):
+        raise StopException
+
+    assert ctx.shared.parallel_fragments.add_wait_time.call_count == 2

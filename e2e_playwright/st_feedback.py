@@ -67,8 +67,8 @@ test_fragment()
 
 if st.button("Create some elements to unmount component"):
     for _ in range(3):
-        # The sleep here is needed, because it won't unmount the
-        # component if this is too fast.
+        # The sleep lets the browser render each element on its own, so the
+        # component below is displaced (and kept mounted) before it is re-emitted.
         time.sleep(1)
         st.write("Another element")
 
@@ -144,3 +144,8 @@ st.write("Ignore default feedback value:", ignore_default_feedback)
 
 if st.button("Apply ignore default feedback", key="apply_ignore_default_feedback"):
     st.write("Applied ignore default feedback value:", ignore_default_feedback)
+
+bound_feedback = st.feedback(
+    "stars", key="bound_rating", default=2, bind="query-params"
+)
+st.write("Bound feedback value:", bound_feedback)
